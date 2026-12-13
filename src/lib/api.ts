@@ -94,5 +94,6 @@ export const api = {
   job: (id: string) => request<DownloadJob>(`/api/download/${id}`, {}, 20_000),
   cancel: (id: string) =>
     request<{ id: string; status: string }>(`/api/download/${id}`, { method: "DELETE" }, 20_000),
-  fileUrl: (path: string) => (path.startsWith("http") ? path : `${API_BASE}${path}`),
+  fileUrl: (path: string) =>
+    path.startsWith("http") || path.startsWith("blob:") ? path : `${API_BASE}${path}`,
 };

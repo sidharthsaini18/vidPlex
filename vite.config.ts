@@ -3,6 +3,11 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
   plugins: [react()],
+  // ffmpeg.wasm spawns its own worker with `new Worker(new URL(...))`; Vite must
+  // see the package source (not a pre-bundled copy) to emit that worker chunk.
+  optimizeDeps: {
+    exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
+  },
   server: {
     port: 5173,
     proxy: {

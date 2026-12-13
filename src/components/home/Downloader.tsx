@@ -381,7 +381,7 @@ export function Downloader() {
               <Gauge className="h-3.5 w-3.5 text-cyan-300" /> Adaptive speed
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <Clock3 className="h-3.5 w-3.5 text-violet-300" /> Files auto-clean in 30 min
+              <Clock3 className="h-3.5 w-3.5 text-violet-300" /> Merged on your device
             </span>
           </div>
         </motion.div>
@@ -555,7 +555,7 @@ function VideoPreview({
                 title={
                   info.via === "backend_proxy"
                     ? `Our backup proxy reached ${sourceHost(info)} on your behalf.`
-                    : `Resolved directly by this browser via ${sourceHost(info)} — your own IP, not our server.`
+                    : `Resolved and downloaded by this browser via ${sourceHost(info)} — your own IP, and the merge runs on your device.`
                 }
                 className={cn(
                   "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium",
@@ -850,7 +850,11 @@ function VideoPreview({
                 </motion.div>
               </div>
               <div className="mt-2 flex items-center justify-between text-[10px] text-slate-600">
-                <span>Encrypted transfer · real media file</span>
+                <span>
+                  {info.via === "invidious"
+                    ? "Processed in your browser · nothing uploaded"
+                    : "Encrypted transfer · real media file"}
+                </span>
                 <span>Keep this tab open</span>
               </div>
             </div>

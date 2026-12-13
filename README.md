@@ -48,15 +48,21 @@ Most "video downloader" demos are front-end theatre:
 
 VidPlex replaces that with a real pipeline:
 
-1. Validate the URL and block private-network targets.
+1. Validate the URL on the client.
 2. Resolve metadata with the visitor's browser first (public Invidious
    instance), then a server-side instance proxy, and only then `yt-dlp`.
 3. Display the real thumbnail, title, duration, channel, and quality list.
-4. Start a background download job.
-5. Merge the best video stream with the best audio stream using `ffmpeg`.
-6. Poll real progress from the server.
-7. Stream the finished MP4 / MP3 / M4A file to the browser.
-8. Save the download to local history and analytics.
+4. Download the adaptive video and audio tracks **in the browser** and merge
+   them on-device with `ffmpeg.wasm` (or fall back to a server job for
+   non-YouTube links and the server proxy tier).
+5. Report real progress (bytes transferred, then merge/encode).
+6. Save the finished MP4 / MP3 / M4A file straight to the visitor's device.
+7. Record the download in local history.
+
+This split matters: public instances sign stream URLs to the requesting IP and
+reject datacenter ranges, so the *browser* is the only client that can download
+the streams it resolved. See
+[why the download is on-device](#why-the-download-is-on-device).
 
 ### Product principles
 
@@ -76,8 +82,9 @@ VidPlex replaces that with a real pipeline:
 ### Downloader
 
 - Real metadata extraction from public URLs.
-- Real MP4 download with video + audio merged by `ffmpeg`.
-- Real MP3 / M4A audio extraction.
+- Real MP4 download with video + audio merged on the visitor's device by
+  `ffmpeg.wasm` (server-side `ffmpeg` for the remaining tiers).
+- Real MP3 / M4A audio extraction, including MP3 encoding in the browser.
 - Quality options generated from the source, including 360p, 480p, 720p, 1080p, 2K, and 4K when available.
 - Unavailable qualities are visibly disabled instead of pretending to work.
 - Live progress with percentage, phase, speed, and ETA.
@@ -205,8 +212,10 @@ Each state has dedicated UI:
 flowchart LR
     U[User Browser] -->|React SPA| FE[Vite + React + Tailwind]
     FE -->|GET /api/v1/videos (user's IP)| INV[Public Invidious instance]
+    FE -->|GET /videoplayback (user's IP)| INV
+    FE -->|ffmpeg.wasm merge / MP3 encode| WASM[On-device media engine]
     FE -->|POST /api/info (last resort)| API[Express API]
-    FE -->|POST /api/download| API
+    FE -->|POST /api/download (non-YouTube / proxy tier)| API
     FE -->|GET /api/download/:id| API
     FE -->|GET /api/download/:id/file| API
 
@@ -219,6 +228,11 @@ flowchart LR
     API --> STORE[JSON stats + recent store]
     FE --> LS[localStorage history / settings]
 ```
+
+The YouTube happy path never touches the API after the HTML bundle loads:
+metadata and media both come from the instance using the visitor's IP, and the
+mux happens in the tab. The API still serves non-YouTube URLs, the instance
+proxy tier, and optional server-side jobs.
 
 ### Runtime modes
 
@@ -248,13 +262,35 @@ Browser → Express :5000
 3. `yt-dlp --dump-single-json` extracts metadata.
 4. The server normalizes formats into a simple `heights[]` + `formats[]` shape.
 5. The frontend renders the real preview and quality options.
-6. `POST /api/download` creates a job and returns `202` immediately.
-7. `yt-dlp` downloads the selected streams; `ffmpeg` merges or extracts audio.
-8. The frontend polls `GET /api/download/:id` every ~900 ms.
-9. On completion, the frontend triggers `GET /api/download/:id/file`.
-10. Express streams the file with the correct MIME type and filename.
-11. The download is recorded in the server stats store and the local history.
-12. Temporary files are deleted after download or after the TTL expires.
+6. The visitor picks a quality and presses **Start download**.
+7. **If the browser resolved the metadata**, the frontend fetches the video and
+   audio streams from the instance with the visitor's IP, then merges them with
+   `ffmpeg.wasm` in a worker and saves the blob. The API is not involved.
+8. **Otherwise**, `POST /api/download` creates a job and returns `202`
+   immediately; `yt-dlp` downloads the streams and `ffmpeg` merges or extracts
+   audio. The frontend polls `GET /api/download/:id` every ~900 ms.
+9. On completion, the browser saves the file — directly from the blob, or from
+   `GET /api/download/:id/file` for server jobs.
+10. The download is recorded in the server stats store (server jobs) and in the
+    local history.
+
+### Why the download is on-device
+
+An Invidious payload requested with `?local=true` returns stream URLs that point
+at the instance, and those URLs are **signed to the requesting IP**. Public
+instances also answer `403` to datacenter ranges — the host observed for this
+project returns `200` to a residential browser and `403` to a cloud IP. The
+combination means:
+
+- The browser can fetch the streams it resolved.
+- The server cannot fetch them, even if it knows the URLs, because the host
+  blocks it and the link is bound to the browser's address.
+
+So the muxer has to run in the browser. `ffmpeg.wasm` (single-thread, no
+`SharedArrayBuffer`) is loaded lazily from a CDN only when a merge or MP3 encode
+is actually needed, then reused for the rest of the session. Nothing is uploaded:
+the tracks are combined in an in-memory virtual filesystem and handed back as a
+blob URL.
 
 ---
 
@@ -273,6 +309,7 @@ Browser → Express :5000
 | Routing | React Router 7 | SPA routes and hash-aware navigation |
 | Notifications | React Hot Toast | Premium toast system |
 | Utilities | clsx + tailwind-merge | Safe conditional class composition |
+| On-device muxing | `@ffmpeg/ffmpeg` + `@ffmpeg/core` (wasm) | Merge adaptive MP4 tracks and encode MP3 without uploading media |
 
 ### Backend
 
@@ -347,6 +384,7 @@ videoDownloader/
    │
    ├─ lib/
    │  ├─ api.ts                   # Typed fetch client
+   │  ├─ clientDownload.ts        # On-device fetch + ffmpeg.wasm merge/MP3 encode
    │  ├─ clientYoutubeService.ts   # Browser-first metadata resolution + tier fallback
    │  ├─ invidious.ts             # Public instance pool, failover, payload normalization
    │  ├─ events.ts                # Cross-component analyze event bus

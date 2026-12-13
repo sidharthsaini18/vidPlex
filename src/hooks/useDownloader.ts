@@ -2,6 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { api, ApiError } from "../lib/api";
 import { clientYoutubeService, ClientSourceError } from "../lib/clientYoutubeService";
+import {
+  disposeClientEngine,
+  downloadInBrowser,
+  requiresOnDeviceDownload,
+  type ClientDownloadProgress,
+} from "../lib/clientDownload";
 import { useStore } from "../lib/store";
 import { isLikelyUrl } from "../lib/format";
 import { fetchInvidiousVideo } from "../lib/invidious";
@@ -54,6 +60,8 @@ export function useDownloader() {
   const lastParams = useRef<DownloadParams | null>(null);
   const retryCount = useRef(0);
   const completedJob = useRef<string | null>(null);
+  const clientAbort = useRef<AbortController | null>(null);
+  const clientBlob = useRef<{ url: string; filename: string } | null>(null);
 
   const stopPolling = useCallback(() => {
     if (pollTimer.current !== null) {
@@ -62,7 +70,24 @@ export function useDownloader() {
     }
   }, []);
 
-  useEffect(() => () => stopPolling(), [stopPolling]);
+  const revokeClientBlob = useCallback(() => {
+    if (!clientBlob.current) return;
+    try {
+      URL.revokeObjectURL(clientBlob.current.url);
+    } catch {
+      /* already revoked */
+    }
+    clientBlob.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopPolling();
+      clientAbort.current?.abort();
+      if (clientBlob.current) URL.revokeObjectURL(clientBlob.current.url);
+      disposeClientEngine();
+    };
+  }, [stopPolling]);
 
   const triggerBrowserDownload = useCallback((target: DownloadJob) => {
     if (!target.downloadUrl) return;
@@ -110,6 +135,84 @@ export function useDownloader() {
       }
     },
     [addHistory, settings.autoDownload, settings.saveHistory, triggerBrowserDownload]
+  );
+
+  /**
+   * Download and mux in this browser.
+   *
+   * Required whenever metadata came from the `invidious` tier: those stream
+   * URLs are signed to the visitor's IP and the instance refuses datacenter
+   * ranges, so the server cannot fetch them on the browser's behalf.
+   */
+  const runOnDevice = useCallback(
+    async (meta: VideoInfo, params: DownloadParams) => {
+      const controller = new AbortController();
+      clientAbort.current = controller;
+      const startedAt = Date.now();
+      const jobId = `client_${startedAt}`;
+
+      const publish = (progress: ClientDownloadProgress, processing: boolean) => {
+        const snapshot: DownloadJob = {
+          id: jobId,
+          status: processing ? "processing" : "downloading",
+          progress: progress.percent,
+          speed: progress.speed,
+          eta: progress.eta,
+          phase: progress.phase,
+          title: meta.title,
+          type: params.type,
+          quality: params.quality,
+          format: params.format,
+          sizeBytes: null,
+          filename: null,
+          error: null,
+          createdAt: startedAt,
+          completedAt: null,
+          downloadUrl: null,
+        };
+        setJob(snapshot);
+        setStage(processing ? "processing" : "downloading");
+      };
+
+      try {
+        const result = await downloadInBrowser(meta, params, controller.signal, (progress) => {
+          const processing = /merging|encoding|preparing media engine/i.test(progress.phase);
+          publish(progress, processing);
+        });
+
+        const url = URL.createObjectURL(result.blob);
+        clientBlob.current = { url, filename: result.filename };
+
+        const finished: DownloadJob = {
+          id: jobId,
+          status: "completed",
+          progress: 100,
+          speed: null,
+          eta: null,
+          phase: "Completed",
+          title: meta.title,
+          type: params.type,
+          quality: params.quality,
+          format: params.format,
+          sizeBytes: result.sizeBytes,
+          filename: result.filename,
+          error: null,
+          createdAt: startedAt,
+          completedAt: Date.now(),
+          downloadUrl: url,
+        };
+        setJob(finished);
+        setStage("completed");
+        completeJob(finished, meta, params);
+      } catch (error) {
+        // `cancel()` already restored the UI; don't flash an error card after it.
+        if (controller.signal.aborted) return;
+        throw error;
+      } finally {
+        if (clientAbort.current === controller) clientAbort.current = null;
+      }
+    },
+    [completeJob]
   );
 
   const poll = useCallback(
@@ -208,6 +311,8 @@ export function useDownloader() {
       if (!info) return;
 
       stopPolling();
+      clientAbort.current?.abort();
+      revokeClientBlob();
       lastParams.current = params;
       setStage("starting");
       setError(null);
@@ -233,6 +338,12 @@ export function useDownloader() {
           } finally {
             toast.dismiss("invidious-refresh");
           }
+        }
+
+        // Instance-resolved streams belong to this browser's IP; mux them here.
+        if (requiresOnDeviceDownload(activeInfo)) {
+          await runOnDevice(activeInfo, params);
+          return;
         }
 
         const selectedVideo =
@@ -293,10 +404,19 @@ export function useDownloader() {
         toast.error(message);
       }
     },
-    [info, poll, stopPolling]
+    [info, poll, revokeClientBlob, runOnDevice, stopPolling]
   );
 
   const cancel = useCallback(async () => {
+    if (clientAbort.current) {
+      clientAbort.current.abort();
+      clientAbort.current = null;
+      setJob(null);
+      setStage(info ? "ready" : "idle");
+      toast("Download cancelled.", { icon: "⏹" });
+      return;
+    }
+
     if (!job) return;
     stopPolling();
     try {
@@ -311,6 +431,9 @@ export function useDownloader() {
 
   const reset = useCallback(() => {
     stopPolling();
+    clientAbort.current?.abort();
+    clientAbort.current = null;
+    revokeClientBlob();
     requestId.current += 1;
     setStage("idle");
     setInfo(null);
@@ -319,7 +442,7 @@ export function useDownloader() {
     setSourceUrl("");
     setAttempts([]);
     completedJob.current = null;
-  }, [stopPolling]);
+  }, [revokeClientBlob, stopPolling]);
 
   const retry = useCallback(() => {
     if (lastParams.current) {
