@@ -10,6 +10,8 @@
     "build": "tsc -b && vite build",
     "start": "node server/index.js",
     "lint": "oxlint",
+    "probe:instances": "node scripts/probe-instances.mjs",
+    "verify:client-first": "vite build --ssr scripts/verify-client-first.ts --outDir .tmp-verify --emptyOutDir && node .tmp-verify/verify-client-first.js",
     "preview": "vite preview"
   },
   "dependencies": {

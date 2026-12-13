@@ -49,7 +49,8 @@ Most "video downloader" demos are front-end theatre:
 VidPlex replaces that with a real pipeline:
 
 1. Validate the URL and block private-network targets.
-2. Ask `yt-dlp` for real metadata and available formats.
+2. Resolve metadata with the visitor's browser first (public Invidious
+   instance), then a server-side instance proxy, and only then `yt-dlp`.
 3. Display the real thumbnail, title, duration, channel, and quality list.
 4. Start a background download job.
 5. Merge the best video stream with the best audio stream using `ffmpeg`.
@@ -203,7 +204,8 @@ Each state has dedicated UI:
 ```mermaid
 flowchart LR
     U[User Browser] -->|React SPA| FE[Vite + React + Tailwind]
-    FE -->|POST /api/info| API[Express API]
+    FE -->|GET /api/v1/videos (user's IP)| INV[Public Invidious instance]
+    FE -->|POST /api/info (last resort)| API[Express API]
     FE -->|POST /api/download| API
     FE -->|GET /api/download/:id| API
     FE -->|GET /api/download/:id/file| API
@@ -239,7 +241,9 @@ Browser → Express :5000
 
 ### Request lifecycle
 
-1. The browser sends a URL to `POST /api/info`.
+1. The browser sends the URL to `clientYoutubeService`, which tries a public
+   Invidious instance directly (the visitor's IP), then our instance proxy, and
+   only then `POST /api/info` (`yt-dlp` on our IP).
 2. The server validates the URL and resolves the hostname to block private IPs.
 3. `yt-dlp --dump-single-json` extracts metadata.
 4. The server normalizes formats into a simple `heights[]` + `formats[]` shape.
@@ -308,11 +312,16 @@ videoDownloader/
 │
 ├─ public/                        # Static assets
 │
+├─ scripts/
+│  ├─ probe-instances.mjs         # Probe Invidious hosts, print a fresh seed list
+│  └─ verify-client-first.ts      # Resolve a sample video through the browser tiers
+│
 ├─ server/
 │  ├─ index.js                    # Express app and API routes
 │  ├─ data/
 │  │  └─ store.json               # Persisted stats and recent downloads
 │  └─ lib/
+│     ├─ invidious.js             # Server-side instance rotation (backend-proxy tier)
 │     ├─ jobs.js                  # Download job manager, progress, cleanup
 │     ├─ security.js              # URL validation, SSRF guard, rate limit
 │     ├─ store.js                 # Stats/recent persistence and seed data
@@ -338,6 +347,8 @@ videoDownloader/
    │
    ├─ lib/
    │  ├─ api.ts                   # Typed fetch client
+   │  ├─ clientYoutubeService.ts   # Browser-first metadata resolution + tier fallback
+   │  ├─ invidious.ts             # Public instance pool, failover, payload normalization
    │  ├─ events.ts                # Cross-component analyze event bus
    │  ├─ format.ts                # Formatting and class utilities
    │  ├─ store.tsx                # History/favorites/settings/analytics context
@@ -389,13 +400,16 @@ resetAll()
 
 ### `useDownloader` hook
 
-The hook is the bridge between UI and backend.
+The hook is the bridge between the UI and `clientYoutubeService`, and between the
+UI and the download API.
 
 Responsibilities:
 
 - Validate URL shape on the client.
-- Call `POST /api/info`.
-- Manage `stage`, `info`, `job`, `error`, and `sourceUrl`.
+- Resolve metadata via `clientYoutubeService.fetchInfo` (browser tier first,
+  backend only as a fallback) and expose `via` and `attempts`.
+- Manage `stage`, `info`, `job`, `error`, `sourceUrl`, and `attempts`.
+- Refresh expiring instance stream URLs just before starting a job.
 - Start a download job.
 - Poll job status with retry/backoff.
 - Detect completion and add history.
@@ -489,6 +503,7 @@ Responsibilities:
 - Rate limiting.
 - URL validation.
 - Info extraction and caching.
+- The Invidious instance proxy (`GET /api/invidious/videos/:id`).
 - Download job creation and polling.
 - File streaming.
 - Static production build serving.
@@ -513,12 +528,28 @@ CORS defaults to `*` for local development and can be restricted with `PUBLIC_OR
 - Oldest entry evicted when full.
 - Cached responses include `cached: true`.
 
+### Instance proxy
+
+`GET /api/invidious/videos/:id` is the second tier of the client-first chain. It
+runs the same instance rotation as the browser, but without CORS restrictions.
+
+- Always requests `?local=true` so the instance proxies its own media.
+- Sends a Chrome user agent: instance `/videoplayback` paths return `403` to
+  non-browser agents.
+- Returns the payload unchanged; the client converts it with `toVideoInfo()`.
+- Caches successful payloads for 5 minutes (`Cache-Control: public, max-age=300`).
+- Returns `502` with `code: "invidious_failed"` when every instance fails.
+
+Instances that fail are demoted in an in-memory health map for 10 minutes;
+discovery via `api.invidious.io` is cached for 6 hours.
+
 ### Rate limits
 
 | Endpoint | Window | Max requests |
 | --- | --- | --- |
 | `POST /api/info` | 60 s | 30 |
 | `POST /api/download` | 60 s | 12 |
+| `GET /api/invidious/videos/:id` | 60 s | 60 |
 
 Rate limiting is per IP using a sliding window. Exceeded requests receive `429` with `Retry-After`.
 
@@ -555,6 +586,20 @@ For audio:
 ```text
 -f ba/b -x --audio-format mp3|m4a --audio-quality 0
 ```
+
+### Instance stream jobs
+
+When `POST /api/download` includes `streams`, `yt-dlp` is skipped entirely
+(`server/lib/jobs.js` → `runStreamJob`):
+
+1. Validate both URLs (`validateMediaUrl` + `assertPublicHost`, 8 KB limit).
+2. Download the video stream (0–70% progress).
+3. Download the audio stream (70–92%).
+4. `ffmpeg -c copy` merge into `media.mp4` (92–100%).
+5. For audio-only requests, convert the source to MP3/M4A instead of merging.
+
+The server never resolves `googlevideo.com` itself on this path, which is why its
+IP is not the thing YouTube blocks.
 
 ### Progress model
 
@@ -625,26 +670,42 @@ sequenceDiagram
     autonumber
     participant User
     participant UI as React UI
+    participant INV as Invidious instance
     participant API as Express API
     participant YT as yt-dlp
     participant FF as ffmpeg
     participant Disk as Temp storage
 
     User->>UI: Paste URL
-    UI->>API: POST /api/info { url }
-    API->>API: validate URL + SSRF check
-    API->>YT: --dump-single-json --skip-download
-    YT-->>API: metadata + formats
-    API-->>UI: normalized VideoInfo
+    UI->>INV: GET /api/v1/videos/:id (user's IP)
+    alt instance healthy
+        INV-->>UI: metadata + proxied streams
+    else every instance failed
+        UI->>API: GET /api/invidious/videos/:id
+        API->>INV: same rotation from the server
+        INV-->>API: metadata + proxied streams
+        API-->>UI: normalized payload
+    else instance tiers exhausted
+        UI->>API: POST /api/info { url }
+        API->>API: validate URL + SSRF check
+        API->>YT: --dump-single-json --skip-download
+        YT-->>API: metadata + formats
+        API-->>UI: normalized VideoInfo
+    end
     UI-->>User: Real preview + quality options
 
     User->>UI: Choose quality / audio
-    UI->>API: POST /api/download { url, type, height, format }
+    UI->>API: POST /api/download { url, type, height, format, streams? }
     API->>API: create job + temp dir
     API-->>UI: 202 { id, status: queued }
-    API->>YT: download selected streams
-    YT->>Disk: media fragments
-    YT->>FF: merge / extract audio
+    alt instance streams supplied
+        API->>INV: GET /videoplayback (proxied video + audio)
+        API->>Disk: media fragments
+    else no streams (yt-dlp path)
+        API->>YT: download selected streams
+        YT->>Disk: media fragments
+    end
+    API->>FF: merge / extract audio
     FF->>Disk: final media file
 
     loop Every ~900 ms
@@ -801,6 +862,48 @@ Analyzes a URL and returns normalized metadata.
 | 422 | `extract_failed` | Platform unsupported, private, or extraction failed |
 | 429 | `rate_limited` | Too many analysis requests |
 
+### `GET /api/invidious/videos/:id`
+
+Second tier of the client-first chain. Fetches an already-normalized Invidious
+payload from a public instance, rotating hosts server-side.
+
+- `:id` must be an 11-character YouTube video ID.
+- Always requests `?local=true`, so returned stream URLs point at the instance's
+  own `/videoplayback` proxy rather than `googlevideo.com`.
+- Successful payloads are cached for 5 minutes.
+- The response is the raw Invidious payload; the client converts it with
+  `toVideoInfo()` in `src/lib/invidious.ts`.
+
+**Response `200`**
+
+```json
+{
+  "type": "video",
+  "title": "Me at the zoo",
+  "videoId": "jNQXAC9IVRw",
+  "lengthSeconds": 19,
+  "author": "jawed",
+  "formatStreams": [],
+  "adaptiveFormats": [
+    {
+      "itag": "160",
+      "type": "video/mp4; codecs=\"avc1.4D400B\"",
+      "qualityLabel": "144p",
+      "bitrate": "83327",
+      "url": "https://instance.example/videoplayback?..."
+    }
+  ]
+}
+```
+
+**Errors**
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_video_id` | Not an 11-character YouTube ID |
+| 429 | `rate_limited` | Too many proxy requests |
+| 502 | `invidious_failed` | Every instance refused or returned nothing usable |
+
 ### `POST /api/download`
 
 Creates a download job and returns immediately.
@@ -818,9 +921,19 @@ Creates a download job and returns immediately.
   "quality": "240p",
   "format": "mp4",
   "direct": false,
-  "duration": 19
+  "duration": 19,
+  "streams": {
+    "video": "https://instance.example/videoplayback?...",
+    "audio": "https://instance.example/videoplayback?..."
+  }
 }
 ```
+
+`streams` is optional. When present the job skips `yt-dlp` entirely, downloads
+the two URLs itself, and merges them with `ffmpeg`. This is the path taken
+whenever metadata came from an instance, which is why the backend never has to
+touch `googlevideo.com` and is not the IP that YouTube blocks. Both URLs are
+validated (protocol, port, resolved host) before the job starts.
 
 For audio:
 
@@ -931,6 +1044,28 @@ All API errors use a consistent shape:
 
 ## 11. Data Models
 
+### `SourceTier` and `SourceAttempt`
+
+Every resolution records which lane answered and every lane that failed.
+
+```ts
+type SourceTier = "invidious" | "backend_proxy" | "backend";
+
+interface SourceAttempt {
+  tier: SourceTier;
+  instance?: string;   // hostname for the browser tier
+  message: string;
+  ms: number;
+}
+
+interface ClientResolveResult {
+  info: VideoInfo;
+  via: SourceTier;
+  instance?: string;
+  attempts: SourceAttempt[];
+}
+```
+
 ### `VideoInfo`
 
 ```ts
@@ -954,6 +1089,14 @@ interface VideoInfo {
   extractor: string;
   direct?: boolean;
   cached?: boolean;
+  /** Which extractor produced this metadata. */
+  source?: "backend" | "invidious" | "piped";
+  /** Which tier of the client-first chain served it. */
+  via?: SourceTier;
+  /** Instance that served the payload, for the browser tiers. */
+  sourceInstance?: string;
+  /** Epoch ms when the stream URLs were resolved; used for expiry refresh. */
+  streamsFetchedAt?: number;
 }
 ```
 
@@ -969,6 +1112,13 @@ interface VideoFormat {
   codec: string | null;
   filesize: number | null;
   hasAudio: boolean;
+  /** Direct or proxied stream URL (instance payloads). */
+  url?: string | null;
+  /** Video-only URL that must be merged with `audioStreamUrl`. */
+  streamUrl?: string | null;
+  audioStreamUrl?: string | null;
+  container?: string;
+  requiresMerge?: boolean;
 }
 ```
 
@@ -1068,6 +1218,60 @@ interface Settings {
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `VITE_API_BASE` | empty (relative `/api`) | API origin when frontend and backend are deployed separately |
+| `VITE_INVIDIOUS_INSTANCES` | built-in seed | Comma-separated public Invidious hosts the browser tries first |
+| `VITE_CLIENT_SOURCE_ORDER` | `invidious,backend_proxy,backend` | Resolution order for YouTube metadata; set to `backend` for server-only |
+| `VITE_INVIDIOUS_PROXY` | `${VITE_API_BASE}/api/invidious/videos` | Override the backend-proxy tier |
+
+### Client-first YouTube extraction
+
+YouTube metadata is resolved **by the user's browser first**, so the request carries
+their residential/mobile IP instead of the Render datacenter IP that trips
+YouTube's bot checks (`extract_failed`).
+
+`src/lib/clientYoutubeService.ts` is the single entry point and tries these tiers
+in order, stopping at the first success:
+
+| # | Tier | Where the request runs | Notes |
+| --- | --- | --- | --- |
+| 1 | `invidious` | Browser → public instance | Two requests race, first success wins, others abort |
+| 2 | `backend_proxy` | Browser → `/api/invidious/videos/:id` | Cheap HTTP hop; no `yt-dlp` |
+| 3 | `backend` | Browser → `/api/info` | `yt-dlp` on our IP — the tier that gets blocked, so it is last |
+
+Non-YouTube links (Instagram, TikTok, X…) skip straight to tier 3 because
+Invidious only serves YouTube.
+
+**What this does and does not change**
+
+- The metadata request now uses the visitor's IP. That is the part that used to
+  fail with `extract_failed`.
+- The media bytes still flow through the instance: browsers cannot fetch
+  `googlevideo.com` URLs directly (probed: `206` but **no**
+  `Access-Control-Allow-Origin`), and the live instance serves adaptive-only
+  streams that need muxing. The backend therefore still merges with `ffmpeg`,
+  but it downloads from the instance's own `/videoplayback` proxy
+  (probed: `206` + `Access-Control-Allow-Origin: *`), never from YouTube
+  directly.
+- Using `local=true` is what makes the instance proxy its media. The backend
+  sends a Chrome user agent because `/videoplayback` returns `403` to non-browser
+  agents.
+
+**Keeping the instance pool alive**
+
+Public instances disappear regularly. Only one HTTPS host currently advertises
+both `api` and `cors` in the official registry. Refresh the seed list with:
+
+```bash
+npm run probe:instances
+```
+
+The script probes each candidate for API availability, CORS headers, stream
+counts, and proxied-media access, then prints a ready-to-paste
+`VITE_INVIDIOUS_INSTANCES=` line.
+
+**Privacy note:** in browser-first mode the visitor's IP and requested video ID
+are visible to the public instance operator. Self-host an instance and set
+`VITE_INVIDIOUS_INSTANCES` to it if that matters, or set
+`VITE_CLIENT_SOURCE_ORDER=backend` to keep everything on your own server.
 
 Example `.env` for a split deployment:
 
@@ -1151,6 +1355,8 @@ npm run server
 | `npm start` | Start Express (serves `dist` if present) |
 | `npm run preview` | Vite preview with API proxy |
 | `npm run lint` | Oxlint |
+| `npm run probe:instances` | Probe public Invidious instances and print a fresh `VITE_INVIDIOUS_INSTANCES` line |
+| `npm run verify:client-first` | Resolve a sample YouTube URL through the browser-first tiers and print the result |
 
 ---
 
@@ -1188,10 +1394,35 @@ Open `http://localhost:5000`.
 
 - Single-node deployment is assumed because jobs and the info cache are in memory.
 - Use a reverse proxy (Nginx, Caddy, Cloudflare Tunnel) for TLS.
-- Set `PUBLIC_ORIGIN` to your real frontend origin.
+- Set `PUBLIC_ORIGIN` to your real frontend origin. The checked-in
+  `render.yaml` ships a placeholder (`https://YOUR-FRONTEND-DOMAIN`) — replace it
+  or every browser call to `/api/*` fails CORS.
 - Ensure the process can write to the OS temp directory and `server/data/`.
 - For multi-instance deployments, replace the in-memory job map with Redis and object storage.
 - Keep `yt-dlp` updated regularly; platforms change often.
+
+**Docker / Render layout**
+
+The `Dockerfile` builds the **API only**: it runs `npm ci --omit=dev` and starts
+`node server/index.js`, without `npm run build`. `server/index.js` serves `/dist`
+when it exists, but `dist` is never produced inside the image.
+
+That means:
+
+- If the React app is hosted separately (Vercel, Netlify, Cloudflare Pages), set
+  `VITE_API_BASE=https://your-api-host` **at frontend build time**, and set
+  `PUBLIC_ORIGIN` on Render to the frontend origin.
+- If you want one Render service to serve both, the Dockerfile must become
+  multi-stage: install dev dependencies, run `npm run build`, and copy `dist`
+  into the runtime image.
+
+`VITE_*` variables are inlined by Vite at build time. Changing
+`VITE_API_BASE`, `VITE_INVIDIOUS_INSTANCES`, or `VITE_CLIENT_SOURCE_ORDER` later
+requires a frontend rebuild; it is not an env change at runtime.
+
+If you add a Content-Security-Policy, `connect-src` must allow the instance
+origins (or `https:`), otherwise the browser tier silently fails and every
+request falls back to the backend.
 
 ---
 
@@ -1209,6 +1440,17 @@ Expected result:
 ✓ TypeScript project build passes
 ✓ Vite production build completes
 ```
+
+### Client-first extraction check
+
+```bash
+npm run verify:client-first
+```
+
+Expected: `"ok": true`, `"via": "invidious"`, a real title, and an empty
+`attempts` array (meaning the browser tier answered without touching the
+backend). If every public instance is down, the command exits non-zero and lists
+each failed tier — which also confirms the fallback chain is wired correctly.
 
 ### API health check
 
@@ -1253,6 +1495,11 @@ Previously verified in this workspace:
 | Real MP3 download | `331,053` bytes, `Content-Type: audio/mpeg` |
 | Content disposition | `attachment` with sanitized filename |
 | Health endpoint | Operational with `yt-dlp` and `ffmpeg` detected |
+| Client-first resolution | `via: invidious`, `attempts: []`, ~1.9 s |
+| Browser-tier failover | bad host logged once, healthy host still answered |
+| Instance-proxied streams → backend merge | `744,413` bytes, `video/mp4`, `ftyp` header |
+| Instance media CORS | `HTTP 206`, `Access-Control-Allow-Origin: *` |
+| Direct `googlevideo` fetch | `HTTP 206`, **no** CORS header (why browser cannot use it) |
 
 ### Browser end-to-end test (Playwright)
 
@@ -1296,6 +1543,8 @@ A headless Chromium smoke test was run against the live Vite app and API:
 - [ ] Invalid URL shows a friendly error.
 - [ ] Skeleton appears while analyzing.
 - [ ] Real thumbnail and metadata render.
+- [ ] YouTube links show a `Browser source · <host>` badge, or `Proxy source` when tier 2 answered.
+- [ ] With the backend stopped, a YouTube link still analyzes via the browser tier.
 - [ ] Unavailable qualities are disabled.
 - [ ] MP4 and MP3 modes switch cleanly.
 - [ ] Progress, speed, and ETA update.
@@ -1343,16 +1592,25 @@ The server blocks:
 - The server stores only aggregate stats and a recent activity feed.
 - Temporary media files are deleted after download or after 30 minutes.
 - The server does not log full media URLs.
+- **Browser-first extraction is a privacy trade-off:** the visitor's IP and the
+  requested video ID are visible to the public instance operator. Deploy your own
+  instance and point `VITE_INVIDIOUS_INSTANCES` at it if that is unacceptable, or
+  set `VITE_CLIENT_SOURCE_ORDER=backend` to keep all extraction on your server.
+- The `streams` field on `POST /api/download` is an SSRF surface that already
+  exists for direct-URL downloads; both URLs are protocol/port/host validated,
+  but only trusted clients should be allowed to set it.
 
 ### Production hardening checklist
 
 - [ ] Set a strict `PUBLIC_ORIGIN`.
 - [ ] Put the API behind HTTPS.
+- [ ] Set `VITE_API_BASE` at **build** time if the frontend and backend are on different origins.
 - [ ] Add authentication if exposing the dashboard publicly.
 - [ ] Add persistent rate limiting (Redis) for multi-instance use.
 - [ ] Add a queue (BullMQ, SQS) for large-scale downloads.
 - [ ] Store files in object storage instead of local temp disk.
 - [ ] Add structured logging and metrics.
+- [ ] Monitor the Invidious host and re-run `npm run probe:instances` when it degrades.
 - [ ] Keep `yt-dlp` and `ffmpeg` patched.
 
 ---
@@ -1362,6 +1620,11 @@ The server blocks:
 ### Performance choices
 
 - Metadata cache avoids repeated slow extractions.
+- Browser-first resolution removes the backend from the common path entirely, so
+  a cold or sleeping Render instance does not block analysis.
+- Two instance requests race, so a slow host costs one timeout instead of
+  serialising the whole pool.
+- Failed hosts are demoted for 10 minutes and discovery is cached for 6 hours.
 - Jobs return `202` immediately; the UI never blocks on a long request.
 - Polling is lightweight and stops automatically on completion or error.
 - `ffmpeg-static` avoids external process setup.
@@ -1373,6 +1636,9 @@ The server blocks:
 
 - Stale-response protection with `requestId`.
 - Poll retry with backoff.
+- Three-tier metadata resolution: browser → instance proxy → `yt-dlp`.
+- Expiring instance stream URLs are refreshed before a job starts.
+- Aborted race losers are not punished in the health cache.
 - Job cleanup on cancel, shutdown, and interval.
 - Atomic JSON persistence.
 - Graceful degradation when stats or health endpoints fail.
@@ -1384,7 +1650,18 @@ The server blocks:
 - Single-node only.
 - Large 4K files depend on disk space and network speed.
 - Some platforms require cookies or login and will fail by design.
-- YouTube may occasionally request bot verification.
+- YouTube may occasionally request bot verification on the `yt-dlp` tier.
+- The public Invidious ecosystem is small and volatile: as of the last probe only
+  one HTTPS host advertised both `api` and `cors`. Keep the seed list fresh with
+  `npm run probe:instances`, or self-host.
+- Instance discipline matters: `/videoplayback` rejects non-browser user agents
+  (`403`), and rapid bursts can be rate limited. Both are handled by retry and
+  absorbed by the fallback tiers, not by the client.
+- The live instance serves adaptive-only streams, so an MP4 with sound is always
+  produced by the backend's `ffmpeg` merge. Only metadata extraction is fully
+  browser-side.
+- Non-YouTube links (Instagram, TikTok, X…) have no Invidious equivalent and
+  always use the `yt-dlp` tier.
 
 ---
 
@@ -1426,8 +1703,39 @@ Confirm the binary exists, or set `FFMPEG_PATH` to a system FFmpeg installation.
 - The video may be private, age-restricted, or region-locked.
 - The platform may require cookies.
 - Try another quality.
+- If the preview said **Browser source**, the instance stream URL expired or the
+  instance rate limited you. Retry — the hook refreshes stale links before
+  starting a job.
 - Update `yt-dlp`.
 - Check the server console for the underlying error.
+
+### "No source could read this video"
+
+The error card lists each tier that failed. Common causes:
+
+| Message | Meaning | Fix |
+| --- | --- | --- |
+| `HTTP 403` from an instance | Instance blocked the request or the API is disabled | `npm run probe:instances`, update `VITE_INVIDIOUS_INSTANCES` |
+| `Failed to fetch` / timeout | Instance is down or slow | Nothing — the next tier should take over |
+| `Our server: extract_failed` | `yt-dlp` on the datacenter IP was blocked | Expected; the instance tiers should have answered first |
+| `invalid_payload` | Host returned HTML (Cloudflare) instead of JSON | Drop that host from the seed list |
+
+Set `VITE_CLIENT_SOURCE_ORDER=backend` to confirm the backend path works on its
+own, and `npm run verify:client-first` to confirm the browser path.
+
+### Instance returns 403 for media but metadata works
+
+`/videoplayback` rejects non-browser user agents. Browsers send their own UA, and
+`server/lib/jobs.js` sends a Chrome UA, so this only affects custom scripts.
+Add a browser `user-agent` header when testing by hand.
+
+### Browser requests to the instance are blocked in production
+
+- Check the browser console for a CORS error: a host without
+  `Access-Control-Allow-Origin` cannot be used, no matter how healthy it looks.
+- Check your Content-Security-Policy. `connect-src` must include the instance
+  origins, or use `https:`.
+- Mixed content: instances must be `https://`.
 
 ### Download completes but the file is tiny
 
@@ -1465,9 +1773,20 @@ Browsers require a secure context (`https` or `localhost`) and user permission. 
 - No cookie/authentication support for private content.
 - No multi-node job queue.
 - Server stats are partly seeded for presentation.
+- Metadata extraction is browser-first, but media still flows through the
+  Invidious instance and is merged server-side. A fully browser-side download
+  would require an in-browser muxer (for example `ffmpeg.wasm`, ~30 MB) and is not
+  implemented.
+- The public instance pool is a single point of failure. There is no automatic
+  self-healing beyond health demotion and discovery, and no user-facing instance
+  picker yet.
 
 ### Possible next steps
 
+- Let users paste their own instance URL in Settings.
+- Optionally add `ffmpeg.wasm` for a fully client-side download.
+- Rotate the instance list at runtime (served from `/api/config`) so a dead host
+  does not require a frontend rebuild.
 - Batch/playlist downloads with a queue UI.
 - Subtitle and thumbnail download options.
 - Cookie import for authenticated content.

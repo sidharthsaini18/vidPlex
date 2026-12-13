@@ -552,10 +552,20 @@ function VideoPreview({
             </span>
             {info.source === "invidious" && (
               <span
-                title={`Metadata and streams resolved via ${sourceHost(info)}`}
-                className="inline-flex items-center gap-1 rounded-full border border-amber-400/20 bg-amber-500/[0.08] px-2 py-0.5 text-[10px] font-medium text-amber-200"
+                title={
+                  info.via === "backend_proxy"
+                    ? `Our backup proxy reached ${sourceHost(info)} on your behalf.`
+                    : `Resolved directly by this browser via ${sourceHost(info)} — your own IP, not our server.`
+                }
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+                  info.via === "backend_proxy"
+                    ? "border-sky-400/20 bg-sky-500/[0.08] text-sky-200"
+                    : "border-emerald-400/20 bg-emerald-500/[0.08] text-emerald-200"
+                )}
               >
-                <ShieldCheck className="h-3 w-3" /> Backup source
+                <ShieldCheck className="h-3 w-3" />
+                {info.via === "backend_proxy" ? "Proxy source" : "Browser source"} · {sourceHost(info)}
               </span>
             )}
             {info.heights.length > 0 && (

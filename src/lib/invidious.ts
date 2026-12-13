@@ -115,20 +115,26 @@ export class InvidiousError extends Error {
 
 /**
  * Public Invidious deployments are volatile: instances disappear, disable
- * their API, or enable Cloudflare. This list is only a seed. The service also
- * discovers API-enabled instances from api.invidious.io and remembers which
- * hosts recently failed, so dead entries stop costing time after one attempt.
+ * their API, or put Cloudflare in front of it. This list is only a seed. The
+ * service also discovers API-enabled instances from api.invidious.io and
+ * remembers which hosts recently failed, so dead entries stop costing time
+ * after one attempt.
  *
- * Override the list at build time with:
+ * Probed 2026-12-13 from a datacenter IP against `GET /api/v1/videos/:id`:
+ *
+ *   yt.chocolatemoo53.com     200, `Access-Control-Allow-Origin: *`   ← usable
+ *   inv.nadeko.net            403 "Endpoint disabled", no CORS
+ *   invidious.nerdvpn.de      403 "access_denied", no CORS
+ *   invidious.tiekoetter.com  403, no CORS
+ *   vid.priv.au               DNS NXDOMAIN
+ *
+ * Only the first host is seeded. If it dies, discovery (and the backend tiers)
+ * take over. Re-run `npm run probe:instances` to refresh this list.
+ *
+ * Override at build time with:
  *   VITE_INVIDIOUS_INSTANCES=https://one.example,https://two.example
  */
-const DEFAULT_INSTANCES = [
-  "https://yt.chocolatemoo53.com",
-  "https://invidious.nerdvpn.de",
-  "https://inv.nadeko.net",
-  "https://vid.priv.au",
-  "https://invidious.tiekoetter.com",
-];
+const DEFAULT_INSTANCES = ["https://yt.chocolatemoo53.com"];
 
 const ENV = (import.meta.env || {}) as Record<string, string | undefined>;
 const API_BASE = (ENV.VITE_API_BASE || "").replace(/\/$/, "");
@@ -230,10 +236,13 @@ function errorMessage(error: unknown): string {
 async function fetchWithTimeout(
   url: string,
   timeoutMs: number,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  externalSignal?: AbortSignal
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  externalSignal?.addEventListener("abort", abort);
   try {
     return await fetch(url, {
       ...init,
@@ -246,6 +255,7 @@ async function fetchWithTimeout(
     });
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", abort);
   }
 }
 
@@ -423,29 +433,6 @@ export function extractYouTubeId(raw: string): string | null {
   return null;
 }
 
-/**
- * Only YouTube links can be served by Invidious. A 4xx validation error from
- * our backend should not be retried against a third party.
- */
-export function isFallbackEligible(error: unknown, url: string): boolean {
-  if (!isYouTubeUrl(url)) return false;
-  const code = (error as { code?: unknown })?.code;
-  const status = Number((error as { status?: unknown })?.status) || 0;
-  if (code === "invalid_url" || code === "not_found") return false;
-  if (typeof code === "string") {
-    return (
-      code === "extract_failed" ||
-      code === "network_error" ||
-      code === "timeout" ||
-      code === "server_error" ||
-      code === "request_failed" ||
-      code === "download_failed" ||
-      code === "busy"
-    );
-  }
-  return status === 0 || status >= 500;
-}
-
 /* -------------------------------------------------------------------------- */
 /* Fetching + normalization                                                    */
 /* -------------------------------------------------------------------------- */
@@ -459,9 +446,23 @@ function isInvidiousVideo(value: unknown): value is InvidiousVideo {
   return Array.isArray(candidate.adaptiveFormats) || Array.isArray(candidate.formatStreams);
 }
 
-async function fetchFromInstance(instance: string, videoId: string): Promise<InvidiousVideo> {
+interface InstanceFetchOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+async function fetchFromInstance(
+  instance: string,
+  videoId: string,
+  options: InstanceFetchOptions = {}
+): Promise<InvidiousVideo> {
   const endpoint = `${instance}/api/v1/videos/${encodeURIComponent(videoId)}?fields=${FIELDS}&local=true`;
-  const response = await fetchWithTimeout(endpoint, REQUEST_TIMEOUT_MS);
+  const response = await fetchWithTimeout(
+    endpoint,
+    options.timeoutMs ?? REQUEST_TIMEOUT_MS,
+    {},
+    options.signal
+  );
   if (!response.ok) {
     let detail = "";
     try {
@@ -486,7 +487,12 @@ async function fetchFromInstance(instance: string, videoId: string): Promise<Inv
   return payload;
 }
 
-async function fetchFromProxy(videoId: string): Promise<InvidiousVideo> {
+/**
+ * Ask our own server to reach an instance. Used as the second tier: it costs a
+ * cheap HTTP hop (no yt-dlp) and still avoids the YouTube bot check that the
+ * datacenter IP trips up.
+ */
+export async function fetchBackendInvidiousPayload(videoId: string): Promise<InvidiousVideo> {
   const endpoint = `${PROXY_BASE}/${encodeURIComponent(videoId)}`;
   const response = await fetchWithTimeout(endpoint, PROXY_TIMEOUT_MS);
   if (!response.ok) {
@@ -748,90 +754,198 @@ export function toVideoInfo(
 }
 
 /**
- * Try every configured/discovered Invidious instance in order. A failure,
- * timeout, non-200 response, malformed payload, or stream-less payload moves
- * on to the next host. If all public instances fail, the Render-hosted proxy
- * is used as a final attempt.
+ * Ordered seed pool: configured instances first, with hosts that already
+ * succeeded in this browser ahead of hosts that failed recently. Failed hosts
+ * are demoted but never dropped, so a recovered instance can still be retried.
  */
-export async function fetchInvidiousVideo(
-  videoId: string,
-  originalUrl = `https://www.youtube.com/watch?v=${videoId}`
-): Promise<VideoInfo> {
-  if (!YOUTUBE_ID_RE.test(videoId)) {
-    throw new InvidiousError("That video ID is not valid.", "invalid_video_id");
-  }
-
+function seedInstances(): string[] {
   const seeds = uniqueInstances(
     (ENV.VITE_INVIDIOUS_INSTANCES || DEFAULT_INSTANCES.join(","))
       .split(",")
       .map(normalizeInstance)
   );
+  if (!seeds.length) return [];
+  const ordered = orderInstances(seeds);
+  const healthy = ordered.filter((instance) => !(instanceHost(instance) in readHealth()));
+  return healthy.length ? healthy : ordered;
+}
 
+export interface InvidiousAttemptEvent {
+  instance: string;
+  message: string;
+  ms: number;
+}
+
+export interface InvidiousFetchOptions {
+  /** Per-request deadline. */
+  timeoutMs?: number;
+  /** Overall deadline for the whole fan-out. */
+  budgetMs?: number;
+  /** Called once per failed host, in completion order. */
+  onAttempt?: (attempt: InvidiousAttemptEvent) => void;
+}
+
+/** How many instance requests may run at the same time. */
+const MAX_INFLIGHT = 2;
+
+/**
+ * Resolve metadata by racing the health-ordered instance pool, two at a time.
+ * The first usable payload wins and every other request is aborted. Discovery
+ * runs in parallel and is merged only once the seed pool is exhausted, so the
+ * common path stays fast.
+ *
+ * This function never talks to our own backend. Backend tiers live in
+ * `clientYoutubeService`, which keeps the precedence explicit.
+ */
+export async function fetchFromInstances(
+  videoId: string,
+  originalUrl = `https://www.youtube.com/watch?v=${videoId}`,
+  options: InvidiousFetchOptions = {}
+): Promise<VideoInfo> {
+  if (!YOUTUBE_ID_RE.test(videoId)) {
+    throw new InvidiousError("That video ID is not valid.", "invalid_video_id");
+  }
+
+  const seeds = seedInstances();
   if (!seeds.length) {
     throw new InvidiousError("No Invidious instances are configured.", "no_instances");
   }
 
-  // Start discovery in parallel with the first seed attempt. It is only awaited
-  // if the seed list is exhausted, so the common path stays fast.
+  const budgetMs = options.budgetMs ?? TOTAL_BUDGET_MS;
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const discovery = discoverInvidiousInstances();
-  const attempts: InvidiousAttempt[] = [];
   const startedAt = Date.now();
+
+  const failures: InvidiousAttempt[] = [];
   const tried = new Set<string>();
+  const controllers = new Set<AbortController>();
 
-  const attempt = async (instance: string): Promise<VideoInfo | null> => {
-    const key = instanceHost(instance).toLowerCase();
-    if (tried.has(key)) return null;
-    tried.add(key);
+  let pool = orderInstances(seeds);
+  let index = 0;
+  let inflight = 0;
+  let exhausted = false;
+  let discovered = false;
+  let settled = false;
+  let pumping = false;
 
-    const remaining = TOTAL_BUDGET_MS - (Date.now() - startedAt);
-    if (remaining < 1_000) return null;
+  return new Promise<VideoInfo>((resolve, reject) => {
+    const stopAll = () => {
+      for (const controller of controllers) controller.abort();
+      controllers.clear();
+    };
 
-    try {
-      const payload = await fetchFromInstance(instance, videoId);
-      const info = toVideoInfo(payload, originalUrl, instance);
-      markInstanceHealthy(instance);
-      return info;
-    } catch (error) {
-      markInstanceFailed(instance);
-      attempts.push({
-        instance,
-        message: errorMessage(error),
-        status: (error as InvidiousError)?.attempts?.[0]?.status,
-      });
+    const settle = (run: () => void) => {
+      if (settled) return;
+      settled = true;
+      stopAll();
+      run();
+    };
+
+    const fail = () =>
+      settle(() =>
+        reject(
+          new InvidiousError(
+            failures.length
+              ? `All browser sources failed (${failures.length} attempt${failures.length === 1 ? "" : "s"}).`
+              : "No browser source was reachable.",
+            failures.length ? "all_failed" : "no_instances",
+            failures
+          )
+        )
+      );
+
+    const launch = (instance: string) => {
+      const controller = new AbortController();
+      controllers.add(controller);
+      inflight += 1;
+      const attemptStarted = Date.now();
+
+      void (async () => {
+        try {
+          const payload = await fetchFromInstance(instance, videoId, {
+            timeoutMs,
+            signal: controller.signal,
+          });
+          const info = toVideoInfo(payload, originalUrl, instance);
+          markInstanceHealthy(instance);
+          settle(() => resolve(info));
+        } catch (error) {
+          // A sibling instance won and this request was aborted. That is not a
+          // failure, so do not poison the health cache with it.
+          if (settled) return;
+          markInstanceFailed(instance);
+          const entry: InvidiousAttempt = {
+            instance,
+            message: errorMessage(error),
+            status: (error as InvidiousError)?.attempts?.[0]?.status,
+          };
+          failures.push(entry);
+          if (!settled) {
+            options.onAttempt?.({ instance, message: entry.message, ms: Date.now() - attemptStarted });
+          }
+        } finally {
+          controllers.delete(controller);
+          inflight -= 1;
+          if (!settled) pump();
+        }
+      })();
+    };
+
+    const nextInstance = async (): Promise<string | null> => {
+      while (index < pool.length) {
+        const instance = pool[index++];
+        if (!instance) continue;
+        const key = instanceHost(instance).toLowerCase();
+        if (tried.has(key)) continue;
+        tried.add(key);
+        return instance;
+      }
+
+      if (!discovered) {
+        discovered = true;
+        try {
+          const extra = await discovery;
+          pool = orderInstances(uniqueInstances([...pool, ...extra]));
+        } catch {
+          /* discovery is best-effort */
+        }
+        if (index < pool.length) return nextInstance();
+      }
+
+      exhausted = true;
       return null;
+    };
+
+    function pump(): void {
+      if (settled || pumping) return;
+      pumping = true;
+
+      void (async () => {
+        try {
+          while (!settled && inflight < MAX_INFLIGHT && Date.now() - startedAt < budgetMs) {
+            const instance = await nextInstance();
+            if (settled || !instance) break;
+            launch(instance);
+          }
+        } finally {
+          pumping = false;
+          if (!settled && inflight === 0 && (exhausted || Date.now() - startedAt >= budgetMs)) {
+            fail();
+          }
+        }
+      })();
     }
-  };
 
-  const orderedSeeds = orderInstances(seeds);
-  const healthySeeds = orderedSeeds.filter((instance) => !(instanceHost(instance) in readHealth()));
-  const seedPool = healthySeeds.length ? healthySeeds : orderedSeeds;
+    pump();
+  });
+}
 
-  for (const instance of seedPool) {
-    const info = await attempt(instance);
-    if (info) return info;
-  }
+/** Backwards-compatible alias for the sequential-style name. */
+export const fetchInvidiousVideo = fetchFromInstances;
 
-  const discovered = await discovery;
-  for (const instance of orderInstances(uniqueInstances([...seeds, ...discovered]))) {
-    const info = await attempt(instance);
-    if (info) return info;
-  }
-
-  // Last resort: the backend proxy. It runs the same rotation from Render's IP
-  // and avoids browser CORS restrictions.
-  try {
-    const payload = await fetchFromProxy(videoId);
-    const info = toVideoInfo(payload, originalUrl);
-    return info;
-  } catch (error) {
-    attempts.push({ instance: "backend-proxy", message: errorMessage(error) });
-  }
-
-  throw new InvidiousError(
-    attempts.length
-      ? `All backup sources failed (${attempts.length} attempt${attempts.length === 1 ? "" : "s"}).`
-      : "No backup sources were reachable.",
-    attempts.length ? "all_failed" : "no_instances",
-    attempts
-  );
+/** Forget cached instance health and discovery, forcing a fresh probe. */
+export function resetInvidiousHealth(): void {
+  safeStorageSet(HEALTH_KEY, "{}");
+  safeStorageSet(DISCOVERY_KEY, "{}");
+  discoveryPromise = null;
 }

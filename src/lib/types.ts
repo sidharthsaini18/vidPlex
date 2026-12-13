@@ -1,5 +1,22 @@
 export type MediaType = "video" | "audio";
 
+/**
+ * Where a piece of metadata came from, in browser-first order:
+ *
+ * - `invidious`     — this browser talked straight to a public instance.
+ * - `backend_proxy` — this browser asked our server to reach an instance.
+ * - `backend`       — our server ran yt-dlp against the source site.
+ */
+export type SourceTier = "invidious" | "backend_proxy" | "backend";
+
+/** One failed attempt in the client-first resolution chain. */
+export interface SourceAttempt {
+  tier: SourceTier;
+  instance?: string;
+  message: string;
+  ms: number;
+}
+
 export interface VideoFormat {
   formatId: string | null;
   height: number;
@@ -50,7 +67,9 @@ export interface VideoInfo {
   direct?: boolean;
   cached?: boolean;
   /** Which extractor produced this metadata. */
-  source?: "backend" | "invidious";
+  source?: "backend" | "invidious" | "piped";
+  /** Which tier of the client-first chain served this metadata. */
+  via?: SourceTier;
   /** Invidious host that served the payload, when applicable. */
   sourceInstance?: string;
   /** True when the primary yt-dlp extractor was blocked and a fallback was used. */

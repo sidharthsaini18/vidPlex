@@ -8,13 +8,7 @@
  * Keep this list in sync with src/lib/invidious.ts. Instances frequently
  * disable their public API, so discovery is used as a second source.
  */
-const DEFAULT_INSTANCES = [
-  "https://yt.chocolatemoo53.com",
-  "https://invidious.nerdvpn.de",
-  "https://inv.nadeko.net",
-  "https://vid.priv.au",
-  "https://invidious.tiekoetter.com",
-];
+const DEFAULT_INSTANCES = ["https://yt.chocolatemoo53.com"];
 
 const FIELDS = [
   "type",

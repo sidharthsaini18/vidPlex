@@ -8,7 +8,10 @@ services:
     plan: starter
     healthCheckPath: /api/health
     envVars:
+      # Same-origin deployment: the container serves the SPA, so browser calls
+      # are relative and CORS is not involved. Leave this blank to default to
+      # "*"; set it to the exact origin if you host the frontend elsewhere.
       - key: PUBLIC_ORIGIN
-        value: https://YOUR-FRONTEND-DOMAIN
+        sync: false
       - key: MAX_CONCURRENT_DOWNLOADS
         value: "2"

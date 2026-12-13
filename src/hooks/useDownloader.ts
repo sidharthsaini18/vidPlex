@@ -1,15 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { api, ApiError } from "../lib/api";
+import { clientYoutubeService, ClientSourceError } from "../lib/clientYoutubeService";
 import { useStore } from "../lib/store";
 import { isLikelyUrl } from "../lib/format";
-import {
-  extractYouTubeId,
-  fetchInvidiousVideo,
-  InvidiousError,
-  isFallbackEligible,
-} from "../lib/invidious";
-import type { DownloadJob, MediaType, VideoInfo } from "../lib/types";
+import { fetchInvidiousVideo } from "../lib/invidious";
+import type { DownloadJob, MediaType, SourceAttempt, VideoInfo } from "../lib/types";
 
 export type DownloaderStage =
   | "idle"
@@ -28,6 +24,22 @@ export interface DownloadParams {
   format: string;
 }
 
+/** Compact, human-readable summary of failed tiers for the error card. */
+function attemptSummary(attempts: SourceAttempt[]): string {
+  return attempts
+    .slice(0, 3)
+    .map((attempt) => {
+      const who =
+        attempt.tier === "invidious"
+          ? attempt.instance || "public instance"
+          : attempt.tier === "backend_proxy"
+            ? "backup proxy"
+            : "our server";
+      return `${who}: ${attempt.message.slice(0, 70)}`;
+    })
+    .join(" · ");
+}
+
 export function useDownloader() {
   const { addHistory, settings } = useStore();
   const [stage, setStage] = useState<DownloaderStage>("idle");
@@ -35,6 +47,7 @@ export function useDownloader() {
   const [job, setJob] = useState<DownloadJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sourceUrl, setSourceUrl] = useState("");
+  const [attempts, setAttempts] = useState<SourceAttempt[]>([]);
 
   const pollTimer = useRef<number | null>(null);
   const requestId = useRef(0);
@@ -136,33 +149,6 @@ export function useDownloader() {
     [completeJob, stopPolling]
   );
 
-  const loadInvidiousFallback = useCallback(async (url: string): Promise<VideoInfo | null> => {
-    const videoId = extractYouTubeId(url);
-    if (!videoId) return null;
-
-    const toastId = "invidious-fallback";
-    toast.loading("Source blocked — switching to a backup instance…", { id: toastId });
-
-    try {
-      const result = await fetchInvidiousVideo(videoId, url);
-      let host = "backup proxy";
-      if (result.sourceInstance) {
-        try {
-          host = new URL(result.sourceInstance).hostname;
-        } catch {
-          host = result.sourceInstance;
-        }
-      }
-      toast.success(`Backup source connected via ${host}.`, { id: toastId, duration: 3600 });
-      return result;
-    } catch (error) {
-      const detail =
-        error instanceof InvidiousError ? error.message : "Every backup instance is busy right now.";
-      toast.error(`Backup source unavailable. ${detail}`, { id: toastId, duration: 5000 });
-      return null;
-    }
-  }, []);
-
   const fetchInfo = useCallback(
     async (rawUrl: string) => {
       const url = rawUrl.trim();
@@ -180,37 +166,41 @@ export function useDownloader() {
       setError(null);
       setInfo(null);
       setJob(null);
+      setAttempts([]);
       completedJob.current = null;
 
       try {
-        const result = await api.info(url);
+        const result = await clientYoutubeService.fetchInfo(url);
         if (current !== requestId.current) return;
-        setInfo(result);
+
+        setInfo(result.info);
+        setAttempts(result.attempts);
         setStage("ready");
-        toast.success(`Found ${result.platform} video — ready to download.`, { duration: 3200 });
+
+        const lane =
+          result.via === "invidious"
+            ? result.instance
+              ? `${result.instance} (your browser)`
+              : "a public instance (your browser)"
+            : result.via === "backend_proxy"
+              ? "the backup proxy"
+              : "our server";
+        toast.success(`Found ${result.info.platform} video via ${lane}.`, { duration: 3200 });
       } catch (err) {
         if (current !== requestId.current) return;
 
-        const canFallBack = isFallbackEligible(err, url);
-        const fallback = canFallBack ? await loadInvidiousFallback(url) : null;
-        if (current !== requestId.current) return;
+        const failures = err instanceof ClientSourceError ? err.attempts : [];
+        const base = err instanceof Error ? err.message : "We couldn't read that link.";
+        const detail = attemptSummary(failures);
+        const message = detail ? `${base} ${detail}` : base;
 
-        if (fallback) {
-          setInfo(fallback);
-          setStage("ready");
-          return;
-        }
-
-        const base = err instanceof ApiError ? err.message : "We couldn't read that link.";
-        const message = canFallBack
-          ? `${base} The backup source also failed — please try again in a minute.`
-          : base;
+        setAttempts(failures);
         setError(message);
         setStage("error");
-        toast.error(message);
+        toast.error(base);
       }
     },
-    [loadInvidiousFallback, stopPolling]
+    [stopPolling]
   );
 
   const start = useCallback(
@@ -233,9 +223,10 @@ export function useDownloader() {
         const stale =
           !info.streamsFetchedAt || Date.now() - info.streamsFetchedAt > 15 * 60 * 1000;
         if (usingFallback && stale) {
-          toast.loading("Preparing a fresh backup stream…", { id: "invidious-refresh" });
+          toast.loading("Refreshing stream links…", { id: "invidious-refresh" });
           try {
             activeInfo = await fetchInvidiousVideo(info.id, info.url);
+            activeInfo.via = info.via === "backend_proxy" ? "backend_proxy" : "invidious";
             setInfo(activeInfo);
           } catch {
             /* Keep the existing metadata and let the backend try it. */
@@ -326,6 +317,7 @@ export function useDownloader() {
     setJob(null);
     setError(null);
     setSourceUrl("");
+    setAttempts([]);
     completedJob.current = null;
   }, [stopPolling]);
 
@@ -352,6 +344,8 @@ export function useDownloader() {
     job,
     error,
     sourceUrl,
+    attempts,
+    via: info?.via ?? null,
     fetchInfo,
     start,
     cancel,
