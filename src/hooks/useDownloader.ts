@@ -10,7 +10,7 @@ import {
 } from "../lib/clientDownload";
 import { useStore } from "../lib/store";
 import { isLikelyUrl } from "../lib/format";
-import { fetchInvidiousVideo } from "../lib/invidious";
+import { applyAudioTrack, fetchInvidiousVideo } from "../lib/invidious";
 import type { DownloadJob, MediaType, SourceAttempt, VideoInfo } from "../lib/types";
 
 export type DownloaderStage =
@@ -28,6 +28,8 @@ export interface DownloadParams {
   height: number;
   quality: string;
   format: string;
+  /** Selected audio language/track id. */
+  audioTrackId?: string | null;
 }
 
 /** Compact, human-readable summary of failed tiers for the error card. */
@@ -320,7 +322,8 @@ export function useDownloader() {
       completedJob.current = null;
 
       try {
-        let activeInfo = info;
+        const audioTrackId = params.audioTrackId || info.selectedAudioTrackId || null;
+        let activeInfo = applyAudioTrack(info, audioTrackId);
         const usingFallback = info.source === "invidious";
 
         // Invidious stream signatures expire. Refresh long-lived metadata just
@@ -330,8 +333,9 @@ export function useDownloader() {
         if (usingFallback && stale) {
           toast.loading("Refreshing stream links…", { id: "invidious-refresh" });
           try {
-            activeInfo = await fetchInvidiousVideo(info.id, info.url);
-            activeInfo.via = info.via === "backend_proxy" ? "backend_proxy" : "invidious";
+            const refreshed = await fetchInvidiousVideo(info.id, info.url);
+            refreshed.via = info.via === "backend_proxy" ? "backend_proxy" : "invidious";
+            activeInfo = applyAudioTrack(refreshed, audioTrackId);
             setInfo(activeInfo);
           } catch {
             /* Keep the existing metadata and let the backend try it. */
@@ -339,6 +343,10 @@ export function useDownloader() {
             toast.dismiss("invidious-refresh");
           }
         }
+
+        const activeAudioTrack =
+          activeInfo.audioTracks?.find((track) => track.id === activeInfo.selectedAudioTrackId) ||
+          null;
 
         // Instance-resolved streams belong to this browser's IP; mux them here.
         if (requiresOnDeviceDownload(activeInfo)) {
@@ -388,6 +396,8 @@ export function useDownloader() {
           direct: activeInfo.direct,
           duration: activeInfo.duration,
           streams,
+          audioTrackId: activeInfo.selectedAudioTrackId || null,
+          audioLanguage: activeAudioTrack?.language || null,
         });
         setJob(started);
         setStage("downloading");

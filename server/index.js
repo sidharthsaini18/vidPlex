@@ -181,6 +181,8 @@ app.post("/api/download", downloadLimiter, async (req, res) => {
       direct: Boolean(body.direct),
       duration: Number(body.duration) || 0,
       streams: body.streams && typeof body.streams === "object" ? body.streams : null,
+      audioTrackId: typeof body.audioTrackId === "string" ? body.audioTrackId : null,
+      audioLanguage: typeof body.audioLanguage === "string" ? body.audioLanguage : null,
     });
     res.status(202).json(job);
   } catch (error) {

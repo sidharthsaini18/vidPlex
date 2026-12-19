@@ -117,12 +117,78 @@ function pickVideoFormat(formats, height) {
   return [...candidates].sort((a, b) => score(b) - score(a))[0];
 }
 
-function bestAudioFormat(formats) {
-  const candidates = formats.filter(
-    (f) => (!f.vcodec || f.vcodec === "none") && f.acodec && f.acodec !== "none"
+function isAudioOnlyFormat(f) {
+  return Boolean(
+    f && (!f.vcodec || f.vcodec === "none") && f.acodec && f.acodec !== "none"
   );
+}
+
+function bestAudioFormat(formats) {
+  const candidates = formats.filter(isAudioOnlyFormat);
   if (!candidates.length) return null;
   return [...candidates].sort((a, b) => (Number(b.abr) || 0) - (Number(a.abr) || 0))[0];
+}
+
+function languageDisplayName(code) {
+  const raw = String(code || "").trim();
+  if (!raw) return "";
+  try {
+    return new Intl.DisplayNames(["en"], { type: "language" }).of(raw) || raw;
+  } catch {
+    return raw.toUpperCase();
+  }
+}
+
+function buildAudioTracks(rawFormats, info) {
+  const formats = rawFormats.filter(isAudioOnlyFormat);
+  if (!formats.length) return [];
+
+  const groups = new Map();
+  for (const format of formats) {
+    const language =
+      typeof format.language === "string" && format.language.trim()
+        ? format.language.trim()
+        : null;
+    const key = language || "__default__";
+    let group = groups.get(key);
+    if (!group) {
+      group = { id: key, language, formats: [], preferences: [] };
+      groups.set(key, group);
+    }
+    group.formats.push(format);
+    const pref = Number(format.language_preference);
+    if (Number.isFinite(pref)) group.preferences.push(pref);
+  }
+
+  const entries = [...groups.values()];
+  let defaultGroup = null;
+  if (typeof info.language === "string" && info.language) {
+    defaultGroup = entries.find((entry) => entry.language === info.language) || null;
+  }
+  if (!defaultGroup) {
+    let bestPref = -Infinity;
+    for (const entry of entries) {
+      const pref = entry.preferences.length ? Math.max(...entry.preferences) : 0;
+      if (pref > bestPref) {
+        bestPref = pref;
+        defaultGroup = entry;
+      }
+    }
+  }
+
+  return entries.map((entry) => {
+    const best = [...entry.formats].sort(
+      (a, b) => (Number(b.abr) || 0) - (Number(a.abr) || 0)
+    )[0];
+    return {
+      id: entry.id,
+      displayName: entry.language ? languageDisplayName(entry.language) : "Default",
+      audioIsDefault: entry === defaultGroup,
+      language: entry.language,
+      bitrate: Math.round(Number(best?.abr) || 0) || null,
+      filesize: formatBytes(best?.filesize || best?.filesize_approx),
+    };
+  });
 }
 
 function qualityLabel(height) {
@@ -160,6 +226,9 @@ export async function fetchVideoInfo(url) {
   const rawFormats = Array.isArray(info.formats) ? info.formats : [];
   const audio = bestAudioFormat(rawFormats);
   const audioBytes = audio ? formatBytes(audio.filesize || audio.filesize_approx) : null;
+  const audioTracks = buildAudioTracks(rawFormats, info);
+  const selectedAudioTrack =
+    audioTracks.find((track) => track.audioIsDefault) || audioTracks[0] || null;
 
   const heights = [
     ...new Set(
@@ -213,10 +282,12 @@ export async function fetchVideoInfo(url) {
     formats: videoFormats,
     heights,
     audioFormats: [
-      { format: "mp3", quality: "320 kbps", bitrate: 320, filesize: audioEstimated },
-      { format: "mp3", quality: "192 kbps", bitrate: 192, filesize: duration ? Math.round((192 * 1000 * duration) / 8) : null },
-      { format: "m4a", quality: "256 kbps", bitrate: 256, filesize: duration ? Math.round((256 * 1000 * duration) / 8) : null },
+      { format: "mp3", quality: "320 kbps", bitrate: 320, filesize: audioEstimated, audioTrackId: selectedAudioTrack?.id || null },
+      { format: "mp3", quality: "192 kbps", bitrate: 192, filesize: duration ? Math.round((192 * 1000 * duration) / 8) : null, audioTrackId: selectedAudioTrack?.id || null },
+      { format: "m4a", quality: "256 kbps", bitrate: 256, filesize: duration ? Math.round((256 * 1000 * duration) / 8) : null, audioTrackId: selectedAudioTrack?.id || null },
     ],
+    audioTracks,
+    selectedAudioTrackId: selectedAudioTrack?.id || null,
     extractor: info.extractor_key || info.extractor || "",
   };
 }

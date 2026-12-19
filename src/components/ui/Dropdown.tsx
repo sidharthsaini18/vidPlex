@@ -19,6 +19,7 @@ export function Dropdown({
   className,
   align = "left",
   compact = false,
+  disabled = false,
 }: {
   items: DropdownItem[];
   value: string;
@@ -28,6 +29,7 @@ export function Dropdown({
   className?: string;
   align?: "left" | "right";
   compact?: boolean;
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -57,13 +59,15 @@ export function Dropdown({
       )}
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => !disabled && setOpen((v) => !v)}
+        disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
         className={cn(
           "flex w-full items-center justify-between gap-3 rounded-2xl border border-white/[0.09] bg-white/[0.04] text-left transition hover:border-white/[0.16] hover:bg-white/[0.06]",
           compact ? "h-10 px-3.5 text-[13px]" : "h-12 px-4 text-sm",
-          open && "border-violet-400/30 bg-white/[0.06]"
+          open && "border-violet-400/30 bg-white/[0.06]",
+          disabled && "cursor-not-allowed opacity-60 hover:border-white/[0.09] hover:bg-white/[0.04]"
         )}
       >
         <span className={cn("truncate font-medium", selected ? "text-white" : "text-slate-500")}>

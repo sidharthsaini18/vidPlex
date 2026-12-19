@@ -17,6 +17,7 @@ const defaultSettings: Settings = {
   autoDownload: true,
   notifications: true,
   saveHistory: true,
+  preferredAudioLanguage: null,
 };
 
 export interface Analytics {

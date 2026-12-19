@@ -1,3 +1,4 @@
+import { applyAudioTrack } from "./invidious";
 import type { MediaType, VideoInfo } from "./types";
 
 /**
@@ -30,6 +31,8 @@ export interface ClientDownloadParams {
   height: number;
   quality: string;
   format: string;
+  /** Audio track/language to download. Defaults to the video's default track. */
+  audioTrackId?: string | null;
 }
 
 export interface ClientDownloadProgress {
@@ -385,11 +388,14 @@ async function encodeMp3(
 /* -------------------------------------------------------------------------- */
 
 export async function downloadInBrowser(
-  info: VideoInfo,
+  sourceInfo: VideoInfo,
   params: ClientDownloadParams,
   signal: AbortSignal,
   onProgress: (progress: ClientDownloadProgress) => void
 ): Promise<ClientDownloadResult> {
+  const info = params.audioTrackId
+    ? applyAudioTrack(sourceInfo, params.audioTrackId)
+    : sourceInfo;
   const title = sanitizeFilename(info.title);
 
   if (params.type === "audio") {

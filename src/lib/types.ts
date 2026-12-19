@@ -17,6 +17,21 @@ export interface SourceAttempt {
   ms: number;
 }
 
+/** One selectable audio track/language returned by the source. */
+export interface AudioTrack {
+  id: string;
+  displayName: string;
+  audioIsDefault: boolean;
+  /** Best-effort BCP-47 language code parsed from the track id. */
+  language?: string | null;
+  /** Best audio-only URL for this track (AAC/M4A preferred). */
+  url?: string | null;
+  /** Best any-codec audio URL for this track, used when AAC isn't available. */
+  fallbackUrl?: string | null;
+  bitrate?: number | null;
+  filesize?: number | null;
+}
+
 export interface VideoFormat {
   formatId: string | null;
   height: number;
@@ -34,6 +49,8 @@ export interface VideoFormat {
   audioStreamUrl?: string | null;
   container?: string;
   requiresMerge?: boolean;
+  /** Audio track whose URL is currently wired into `audioStreamUrl`. */
+  audioTrackId?: string | null;
 }
 
 export interface AudioFormat {
@@ -44,6 +61,8 @@ export interface AudioFormat {
   /** Direct audio stream URL when the metadata came from Invidious. */
   url?: string | null;
   container?: string;
+  /** Audio track whose URL is currently wired into `url`. */
+  audioTrackId?: string | null;
 }
 
 export interface VideoInfo {
@@ -63,6 +82,10 @@ export interface VideoInfo {
   formats: VideoFormat[];
   heights: number[];
   audioFormats: AudioFormat[];
+  /** Every distinct audio track/language available for this video. */
+  audioTracks?: AudioTrack[];
+  /** Currently selected audio track id (defaults to `audioIsDefault`). */
+  selectedAudioTrackId?: string | null;
   extractor: string;
   direct?: boolean;
   cached?: boolean;
@@ -133,6 +156,8 @@ export interface Settings {
   autoDownload: boolean;
   notifications: boolean;
   saveHistory: boolean;
+  /** Last audio language the user picked, reused when a video offers it. */
+  preferredAudioLanguage?: string | null;
 }
 
 export interface StatsPayload {

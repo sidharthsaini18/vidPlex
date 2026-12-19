@@ -61,19 +61,72 @@ function safeArgs(args) {
   return args;
 }
 
-function videoFormatSelector(height) {
+function sanitizeLanguage(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^[A-Za-z0-9_-]{2,32}$/.test(trimmed) ? trimmed : null;
+}
+
+function videoFormatSelector(height, audioLanguage) {
   const h = Number(height);
-  if (!h || h <= 0) return "bv*+ba/b";
-  return [
+  const lang = sanitizeLanguage(audioLanguage);
+  const languageAudio = lang
+    ? [
+        `ba[language=${lang}][ext=m4a]`,
+        `ba[language=${lang}]`,
+        `ba[language^=${lang}][ext=m4a]`,
+        `ba[language^=${lang}]`,
+      ]
+    : [];
+
+  if (!h || h <= 0) {
+    const selectors = lang ? [`bv*+${languageAudio[0]}`, ...languageAudio.slice(1).map((ba) => `bv*+${ba}`)] : [];
+    selectors.push("bv*+ba/b");
+    return selectors.join("/");
+  }
+
+  const selectors = [];
+  if (lang) {
+    selectors.push(
+      `bv*[height<=${h}][ext=mp4]+ba[language=${lang}][ext=m4a]`,
+      `bv*[height<=${h}][ext=mp4]+ba[language=${lang}]`,
+      `bv*[height<=${h}]+ba[language=${lang}]`,
+      `bv*[height<=${h}][ext=mp4]+ba[language^=${lang}][ext=m4a]`,
+      `bv*[height<=${h}][ext=mp4]+ba[language^=${lang}]`,
+      `bv*[height<=${h}]+ba[language^=${lang}]`
+    );
+  }
+  selectors.push(
     `bv*[height<=${h}][ext=mp4]+ba[ext=m4a]`,
     `bv*[height<=${h}]+ba`,
     `b[height<=${h}]`,
     `bv*[height<=${h}]`,
-    "bv*+ba/b",
-  ].join("/");
+    "bv*+ba/b"
+  );
+  return selectors.join("/");
 }
 
-export async function startJob({ url, title, thumbnail, platform, type, height, quality, format, direct, duration, streams }) {
+function audioFormatSelector(audioLanguage) {
+  const lang = sanitizeLanguage(audioLanguage);
+  if (!lang) return "ba/b";
+  return [`ba[language=${lang}]`, `ba[language^=${lang}]`, "ba/b"].join("/");
+}
+
+export async function startJob({
+  url,
+  title,
+  thumbnail,
+  platform,
+  type,
+  height,
+  quality,
+  format,
+  direct,
+  duration,
+  streams,
+  audioTrackId,
+  audioLanguage,
+}) {
   if (getJobCount() >= MAX_CONCURRENT) {
     throw new JobError(
       "All download slots are busy right now. Please try again in a few seconds.",
@@ -100,6 +153,8 @@ export async function startJob({ url, title, thumbnail, platform, type, height, 
     format: ext,
     direct: Boolean(direct),
     duration: Number(duration) || 0,
+    audioTrackId: typeof audioTrackId === "string" ? audioTrackId.slice(0, 64) : null,
+    audioLanguage: sanitizeLanguage(audioLanguage),
     status: "queued",
     progress: 0,
     speed: null,
@@ -147,9 +202,17 @@ function runYtdlpJob(job) {
     ];
 
     if (job.type === "audio") {
-      args.push("-f", "ba/b", "-x", "--audio-format", job.format === "m4a" ? "m4a" : "mp3", "--audio-quality", "0");
+      args.push(
+        "-f",
+        audioFormatSelector(job.audioLanguage),
+        "-x",
+        "--audio-format",
+        job.format === "m4a" ? "m4a" : "mp3",
+        "--audio-quality",
+        "0"
+      );
     } else {
-      args.push("-f", videoFormatSelector(job.height));
+      args.push("-f", videoFormatSelector(job.height, job.audioLanguage));
       args.push("--merge-output-format", "mp4", "--remux-video", "mp4");
     }
     args.push("--no-mtime", job.url);

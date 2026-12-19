@@ -89,6 +89,9 @@ export const api = {
       video?: string | null;
       audio?: string | null;
     } | null;
+    /** Selected audio track id / language for yt-dlp fallback jobs. */
+    audioTrackId?: string | null;
+    audioLanguage?: string | null;
   }) =>
     request<DownloadJob>("/api/download", { method: "POST", body: JSON.stringify(payload) }, 30_000),
   job: (id: string) => request<DownloadJob>(`/api/download/${id}`, {}, 20_000),

@@ -13,6 +13,7 @@ import {
   FileVideo,
   Gauge,
   Link2,
+  Languages,
   Loader2,
   RotateCcw,
   ShieldCheck,
@@ -23,6 +24,7 @@ import {
 import toast from "react-hot-toast";
 import { useDownloader } from "../../hooks/useDownloader";
 import { useStore } from "../../lib/store";
+import { defaultAudioTrackId } from "../../lib/invidious";
 import { onAnalyze } from "../../lib/events";
 import { formatBytes, formatCount, formatDuration, qualityLabel } from "../../lib/format";
 import type { MediaType, VideoInfo } from "../../lib/types";
@@ -63,14 +65,16 @@ export function Downloader() {
     retry,
     redownload,
   } = useDownloader();
-  const { settings } = useStore();
+  const { settings, updateSettings } = useStore();
 
   const [url, setUrl] = useState("");
   const [type, setType] = useState<MediaType>("video");
   const [height, setHeight] = useState(1080);
   const [bitrate, setBitrate] = useState(320);
   const [audioFormat, setAudioFormat] = useState<"mp3" | "m4a">("mp3");
+  const [audioTrackId, setAudioTrackId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const infoIdRef = useRef<string | null>(null);
 
   const busy = stage === "fetching" || stage === "starting" || stage === "downloading" || stage === "processing";
   const completed = stage === "completed";
@@ -93,6 +97,35 @@ export function Downloader() {
     fetchInfo(pending);
     window.history.replaceState({}, "", `${window.location.pathname}${window.location.hash}`);
   }, [fetchInfo]);
+
+  useEffect(() => {
+    if (!info) {
+      infoIdRef.current = null;
+      setAudioTrackId(null);
+      return;
+    }
+    const isNewVideo = infoIdRef.current !== info.id;
+    infoIdRef.current = info.id;
+    const tracks = info.audioTracks || [];
+    setAudioTrackId((current) => {
+      if (!isNewVideo && current && tracks.some((track) => track.id === current)) {
+        return current;
+      }
+      const preferred = settings.preferredAudioLanguage?.trim().toLowerCase();
+      if (isNewVideo && preferred && tracks.length > 1) {
+        const base = preferred.split("-")[0];
+        const trackCodes = tracks.map((track) => ({
+          track,
+          code: (track.language || track.id).toLowerCase(),
+        }));
+        const match =
+          trackCodes.find(({ code }) => code === preferred)?.track ||
+          trackCodes.find(({ code }) => code.split("-")[0] === base)?.track;
+        if (match) return match.id;
+      }
+      return defaultAudioTrackId(info);
+    });
+  }, [info, settings.preferredAudioLanguage]);
 
   useEffect(() => {
     if (!info) return;
@@ -165,6 +198,20 @@ export function Downloader() {
     }
   };
 
+  const audioTracks = info?.audioTracks || [];
+  const selectedAudioTrack =
+    audioTracks.find((track) => track.id === audioTrackId) ||
+    audioTracks.find((track) => track.audioIsDefault) ||
+    audioTracks[0] ||
+    null;
+
+  const handleAudioTrackChange = (id: string) => {
+    setAudioTrackId(id);
+    const track = audioTracks.find((item) => item.id === id);
+    const language = track?.language || track?.id || null;
+    if (language) updateSettings({ preferredAudioLanguage: language });
+  };
+
   const handleDownload = () => {
     if (!info) return;
     start({
@@ -172,6 +219,7 @@ export function Downloader() {
       height: type === "video" ? height : 0,
       quality: type === "video" ? (height === 0 ? "Source" : qualityLabel(height)) : `${bitrate} kbps`,
       format: type === "video" ? "mp4" : audioFormat,
+      audioTrackId: selectedAudioTrack?.id || audioTrackId || null,
     });
   };
 
@@ -353,6 +401,9 @@ export function Downloader() {
                     onBitrateChange={setBitrate}
                     audioFormat={audioFormat}
                     onAudioFormatChange={setAudioFormat}
+                    audioTracks={audioTracks}
+                    audioTrackId={selectedAudioTrack?.id || audioTrackId || ""}
+                    onAudioTrackChange={handleAudioTrackChange}
                     qualityOptions={qualityOptions}
                     estimatedSize={estimatedSize}
                     downloadLabel={downloadLabel}
@@ -439,6 +490,9 @@ interface VideoPreviewProps {
   onBitrateChange: (bitrate: number) => void;
   audioFormat: "mp3" | "m4a";
   onAudioFormatChange: (format: "mp3" | "m4a") => void;
+  audioTracks: NonNullable<VideoInfo["audioTracks"]>;
+  audioTrackId: string;
+  onAudioTrackChange: (id: string) => void;
   qualityOptions: Array<{ height: number; label: string; filesize: number | null; available: boolean }>;
   estimatedSize: number | null;
   downloadLabel: string;
@@ -465,6 +519,9 @@ function VideoPreview({
   onBitrateChange,
   audioFormat,
   onAudioFormatChange,
+  audioTracks,
+  audioTrackId,
+  onAudioTrackChange,
   qualityOptions,
   estimatedSize,
   downloadLabel,
@@ -753,6 +810,55 @@ function VideoPreview({
             </div>
           )}
         </div>
+
+        {audioTracks.length > 1 && (
+          <div className="mt-4 border-t border-white/[0.06] pt-4">
+            <div className="flex items-center gap-2.5">
+              <span className="grid h-8 w-8 place-items-center rounded-lg bg-cyan-500/15 text-cyan-200">
+                <Languages className="h-4 w-4" />
+              </span>
+              <div>
+                <span className="block text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                  Audio language
+                </span>
+                <span className="block text-[10px] text-slate-600">
+                  {audioTracks.length} languages available · applies to video and audio downloads · your
+                  choice is remembered
+                </span>
+              </div>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-1.5">
+              {audioTracks.map((track) => {
+                const active = audioTrackId === track.id;
+                return (
+                  <button
+                    key={track.id}
+                    type="button"
+                    title={track.language || track.id}
+                    onClick={() => onAudioTrackChange(track.id)}
+                    disabled={busy}
+                    aria-pressed={active}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[12px] font-medium transition-all duration-200",
+                      active
+                        ? "border-cyan-400/40 bg-cyan-500/[0.12] text-white shadow-[0_0_20px_-8px_rgba(6,182,212,.8)]"
+                        : "border-white/[0.07] bg-white/[0.02] text-slate-300 hover:border-white/[0.16] hover:bg-white/[0.05]",
+                      busy && "cursor-not-allowed opacity-70"
+                    )}
+                  >
+                    <span>{track.displayName}</span>
+                    {track.audioIsDefault && (
+                      <span className="rounded bg-white/10 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-slate-400">
+                        Default
+                      </span>
+                    )}
+                    {active && <Check className="h-3 w-3 text-cyan-200" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="mt-4 flex flex-col gap-3 border-t border-white/[0.06] pt-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3 text-[11px] text-slate-500">

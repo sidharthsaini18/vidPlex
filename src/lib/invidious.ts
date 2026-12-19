@@ -1,5 +1,5 @@
 import { formatDuration, qualityLabel } from "./format";
-import type { AudioFormat, VideoFormat, VideoInfo } from "./types";
+import type { AudioFormat, AudioTrack, VideoFormat, VideoInfo } from "./types";
 
 /* -------------------------------------------------------------------------- */
 /* Invidious payload types                                                     */
@@ -32,6 +32,12 @@ export interface InvidiousStream {
   audioQuality?: string;
   audioSampleRate?: number;
   audioChannels?: number;
+  /** Multi-language audio track metadata. Multiple streams can share one track. */
+  audioTrack?: {
+    id: string;
+    displayName: string;
+    audioIsDefault: boolean;
+  };
   resolution?: string;
   size?: string;
   clen?: string;
@@ -566,12 +572,251 @@ function bestVideoAt(streams: InvidiousStream[], height: number): InvidiousStrea
   return [...candidates].sort((a, b) => score(b) - score(a))[0] || null;
 }
 
-function bestAudio(streams: InvidiousStream[], preferAac: boolean): InvidiousStream | null {
-  const candidates = streams.filter(isAudio);
-  if (!candidates.length) return null;
-  const aac = candidates.filter((stream) => /^audio\/mp4/i.test(stream.type || ""));
-  const pool = preferAac && aac.length ? aac : candidates;
+const DEFAULT_AUDIO_TRACK_KEY = "__default__";
+
+/**
+ * Pull a BCP-47-ish language code out of a track id such as `en`, `en-US`,
+ * `pt-BR`, `en-orig`, or `name:english`. Returns null when it can't tell.
+ */
+export function languageCodeFromTrack(value: string | undefined | null): string | null {
+  if (!value) return null;
+  const raw = value
+    .trim()
+    .replace(/^name:/i, "")
+    .replace(/[-_](orig|original|dub|dubbed|default|main)(?:[-_.].*)?$/i, "");
+  const match = raw.match(
+    /^([A-Za-z]{2,3})(?:[-_]([A-Za-z]{2}|[A-Za-z]{4}|\d{3})(?![A-Za-z]))?/
+  );
+  if (!match) return null;
+  return match[2] ? `${match[1]}-${match[2]}` : match[1];
+}
+
+const LANGUAGE_NAMES: Record<string, string> = {
+  ar: "Arabic",
+  de: "German",
+  en: "English",
+  es: "Spanish",
+  fr: "French",
+  hi: "Hindi",
+  id: "Indonesian",
+  it: "Italian",
+  ja: "Japanese",
+  ko: "Korean",
+  pt: "Portuguese",
+  ru: "Russian",
+  tr: "Turkish",
+  vi: "Vietnamese",
+  zh: "Chinese",
+};
+
+/** Human-readable language name for a code, e.g. `de-DE` → "German (Germany)". */
+export function audioLanguageDisplayName(code: string): string {
+  const raw = code.trim();
+  if (!raw) return "";
+  try {
+    const display = new Intl.DisplayNames(["en"], { type: "language" }).of(raw);
+    if (display) return display;
+  } catch {
+    /* fall through to the built-in table */
+  }
+  const base = raw.split(/[-_]/)[0].toLowerCase();
+  return LANGUAGE_NAMES[base] || raw.toUpperCase();
+}
+
+interface AudioTrackMeta {
+  id: string;
+  displayName: string;
+  audioIsDefault: boolean;
+  language: string | null;
+  /** True when the payload carried real `audioTrack` metadata. */
+  explicit: boolean;
+}
+
+interface XtagsAudioInfo {
+  language: string | null;
+  original: boolean;
+}
+
+/**
+ * Some Invidious builds omit `audioTrack` from adaptiveFormats but still keep
+ * YouTube's `xtags` hint in the stream URL:
+ *   ?...&xtags=acont%3Doriginal%3Alang%3Den-US
+ *   ?...&xtags=acont%3Ddubbed-auto%3Alang%3Dde-DE
+ * Parsing this is the difference between a single merged "Default" track and
+ * a working language picker on multi-language videos.
+ */
+function parseXtagsAudioInfo(url: string | undefined): XtagsAudioInfo | null {
+  if (!url) return null;
+  try {
+    const xtags = new URL(url).searchParams.get("xtags");
+    if (!xtags) return null;
+    let language: string | null = null;
+    let acont: string | null = null;
+    for (const part of xtags.split(":")) {
+      const separator = part.indexOf("=");
+      if (separator <= 0) continue;
+      const key = part.slice(0, separator).trim().toLowerCase();
+      const value = part.slice(separator + 1).trim();
+      if (!value) continue;
+      if (key === "lang") language = value;
+      if (key === "acont") acont = value.toLowerCase();
+    }
+    if (!language && !acont) return null;
+    return { language, original: acont === "original" };
+  } catch {
+    return null;
+  }
+}
+
+function resolveAudioTrackMeta(stream: InvidiousStream): AudioTrackMeta | null {
+  const meta = stream.audioTrack;
+  if (meta && (meta.id?.trim() || meta.displayName?.trim())) {
+    const id =
+      meta.id?.trim() || `name:${(meta.displayName || "").trim().toLowerCase()}`;
+    const language = languageCodeFromTrack(id) || languageCodeFromTrack(meta.displayName);
+    return {
+      id,
+      displayName:
+        meta.displayName?.trim() || audioLanguageDisplayName(language || id) || id,
+      audioIsDefault: Boolean(meta.audioIsDefault),
+      language,
+      explicit: true,
+    };
+  }
+
+  const fromUrl = parseXtagsAudioInfo(stream.url);
+  if (fromUrl?.language) {
+    const language = fromUrl.language;
+    const name = audioLanguageDisplayName(language) || language;
+    return {
+      id: language,
+      displayName: fromUrl.original ? `${name} (Original)` : name,
+      audioIsDefault: fromUrl.original,
+      language: languageCodeFromTrack(language) || language,
+      explicit: false,
+    };
+  }
+  return null;
+}
+
+function audioTrackKey(stream: InvidiousStream): string {
+  return resolveAudioTrackMeta(stream)?.id || DEFAULT_AUDIO_TRACK_KEY;
+}
+
+function bestAudioIn(streams: InvidiousStream[], preferAac: boolean): InvidiousStream | null {
+  if (!streams.length) return null;
+  const aac = streams.filter((stream) => /^audio\/mp4/i.test(stream.type || ""));
+  const pool = preferAac && aac.length ? aac : streams;
   return [...pool].sort((a, b) => bitrateOf(b) - bitrateOf(a))[0] || null;
+}
+
+function defaultTrackOf(tracks: AudioTrack[]): AudioTrack | null {
+  if (!tracks.length) return null;
+  return (
+    tracks.find((track) => track.audioIsDefault) ||
+    tracks.find(
+      (track) => /original/i.test(track.displayName) || /-orig(?:$|[-_.])/i.test(track.id)
+    ) ||
+    tracks[0] ||
+    null
+  );
+}
+
+/** Build the deduplicated track list (one entry per audio track/language). */
+function buildAudioTracks(streams: InvidiousStream[]): AudioTrack[] {
+  interface Group {
+    id: string;
+    displayName: string;
+    audioIsDefault: boolean;
+    language: string | null;
+    explicit: boolean;
+    streams: InvidiousStream[];
+  }
+  const groups = new Map<string, Group>();
+
+  for (const stream of streams) {
+    if (!isAudio(stream)) continue;
+    const resolved = resolveAudioTrackMeta(stream);
+    const key = resolved?.id || DEFAULT_AUDIO_TRACK_KEY;
+    const existing = groups.get(key);
+    if (existing) {
+      if (resolved?.audioIsDefault) existing.audioIsDefault = true;
+      if (resolved?.explicit && !existing.explicit) {
+        existing.displayName = resolved.displayName;
+        existing.language = resolved.language;
+        existing.explicit = true;
+      }
+      existing.streams.push(stream);
+      continue;
+    }
+    groups.set(key, {
+      id: key,
+      displayName:
+        resolved?.displayName || (key === DEFAULT_AUDIO_TRACK_KEY ? "Default" : key),
+      audioIsDefault: resolved?.audioIsDefault ?? key === DEFAULT_AUDIO_TRACK_KEY,
+      language:
+        resolved?.language ||
+        languageCodeFromTrack(key) ||
+        languageCodeFromTrack(resolved?.displayName),
+      explicit: resolved?.explicit || false,
+      streams: [stream],
+    });
+  }
+
+  return [...groups.values()].map((group) => {
+    const aac = bestAudioIn(group.streams, true);
+    const any = bestAudioIn(group.streams, false);
+    const chosen = aac || any;
+    return {
+      id: group.id,
+      displayName: group.displayName,
+      audioIsDefault: group.audioIsDefault,
+      language: group.language,
+      url: chosen?.url || null,
+      fallbackUrl: any?.url || null,
+      bitrate: bitrateOf(chosen) || null,
+      filesize: numberValue(chosen?.clen) || null,
+    };
+  });
+}
+
+/**
+ * Point every adaptive video format and audio-only option at one audio track.
+ * The raw track list carries every track's URL, so switching languages never
+ * needs a network round-trip or re-analysis.
+ */
+export function applyAudioTrack(info: VideoInfo, trackId?: string | null): VideoInfo {
+  const tracks = Array.isArray(info.audioTracks) ? info.audioTracks : [];
+  if (!tracks.length) return info;
+
+  const selected =
+    tracks.find((track) => track.id === trackId) || defaultTrackOf(tracks) || tracks[0];
+  if (!selected) return info;
+
+  const audioUrl = selected.url || selected.fallbackUrl || null;
+  const m4aUrl = selected.url || selected.fallbackUrl || null;
+  const mp3Url = selected.fallbackUrl || selected.url || null;
+
+  return {
+    ...info,
+    selectedAudioTrackId: selected.id,
+    formats: info.formats.map((format) =>
+      format.requiresMerge && audioUrl
+        ? { ...format, audioStreamUrl: audioUrl, audioTrackId: selected.id }
+        : format
+    ),
+    audioFormats: info.audioFormats.map((format) => {
+      const url = format.format === "m4a" ? m4aUrl : mp3Url;
+      return url ? { ...format, url, audioTrackId: selected.id } : format;
+    }),
+  };
+}
+
+/** Default track id for the selector, preferring `audioIsDefault`, then original. */
+export function defaultAudioTrackId(info: VideoInfo | null | undefined): string | null {
+  if (!info) return null;
+  const tracks = Array.isArray(info.audioTracks) ? info.audioTracks : [];
+  return defaultTrackOf(tracks)?.id || info.selectedAudioTrackId || null;
 }
 
 function isExpiredStream(stream: InvidiousStream): boolean {
@@ -633,7 +878,17 @@ export function toVideoInfo(
   const audio = adaptive.filter(isAudio);
   const progressive = muxed.filter(isMuxedVideo);
   const mp4Video = adaptive.filter(isMp4Video);
-  const aacAudio = bestAudio(audio, true);
+
+  // Group streams by audioTrack.id and pick exactly one track for every
+  // format/audio option so a multi-language video never mixes tracks.
+  const audioTracks = buildAudioTracks(audio);
+  const selectedTrack = defaultTrackOf(audioTracks);
+  const selectedAudioStreams = selectedTrack
+    ? audio.filter((stream) => audioTrackKey(stream) === selectedTrack.id)
+    : audio;
+  const aacAudio = bestAudioIn(selectedAudioStreams, true);
+  const anyAudio = bestAudioIn(selectedAudioStreams, false);
+  const mergeAudio = aacAudio || anyAudio;
 
   const heights = [
     ...new Set(
@@ -647,7 +902,6 @@ export function toVideoInfo(
   for (const height of heights) {
     const adaptiveVideo = bestVideoAt(mp4Video, height);
     const muxedVideo = bestVideoAt(progressive, height);
-    const mergeAudio = bestAudio(audio, true) || bestAudio(audio, false);
     const useAdaptive = Boolean(adaptiveVideo && mergeAudio);
     const chosen = useAdaptive ? adaptiveVideo : muxedVideo || adaptiveVideo;
     if (!chosen) continue;
@@ -673,6 +927,7 @@ export function toVideoInfo(
       audioStreamUrl: selectedAudio?.url || null,
       container: "mp4",
       requiresMerge: Boolean(selectedAudio),
+      audioTrackId: selectedTrack?.id || null,
     });
   }
 
@@ -690,44 +945,49 @@ export function toVideoInfo(
   const estimatedAudioBytes = (kbps: number) =>
     seconds > 0 ? Math.round((kbps * 1000 * seconds) / 8) : null;
 
+  const mp3Source = anyAudio || aacAudio;
   const audioFormats: AudioFormat[] = [
     {
       format: "mp3",
       quality: "320 kbps",
       bitrate: 320,
       filesize: estimatedAudioBytes(320),
-      url: bestAudio(audio, false)?.url || null,
+      url: mp3Source?.url || null,
       container: "mp3",
+      audioTrackId: selectedTrack?.id || null,
     },
     {
       format: "mp3",
       quality: "192 kbps",
       bitrate: 192,
       filesize: estimatedAudioBytes(192),
-      url: bestAudio(audio, false)?.url || null,
+      url: mp3Source?.url || null,
       container: "mp3",
+      audioTrackId: selectedTrack?.id || null,
     },
     {
       format: "mp3",
       quality: "128 kbps",
       bitrate: 128,
       filesize: estimatedAudioBytes(128),
-      url: bestAudio(audio, false)?.url || null,
+      url: mp3Source?.url || null,
       container: "mp3",
+      audioTrackId: selectedTrack?.id || null,
     },
     {
       format: "m4a",
       quality: `${audioBitrate} kbps`,
       bitrate: audioBitrate,
       filesize: numberValue(aacAudio?.clen) || estimatedAudioBytes(audioBitrate),
-      url: aacAudio?.url || bestAudio(audio, false)?.url || null,
+      url: aacAudio?.url || anyAudio?.url || null,
       container: "m4a",
+      audioTrackId: selectedTrack?.id || null,
     },
   ];
 
   const sourceInstance = instance ? normalizeInstance(instance) : undefined;
 
-  return {
+  const baseInfo: VideoInfo = {
     id: payload.videoId,
     url: originalUrl,
     title: String(payload.title || "Untitled video").slice(0, 240),
@@ -744,6 +1004,8 @@ export function toVideoInfo(
     formats,
     heights: formats.map((format) => format.height),
     audioFormats,
+    audioTracks,
+    selectedAudioTrackId: selectedTrack?.id || null,
     extractor: "invidious",
     direct: false,
     source: "invidious",
@@ -751,6 +1013,8 @@ export function toVideoInfo(
     sourceInstance,
     streamsFetchedAt: Date.now(),
   };
+
+  return applyAudioTrack(baseInfo, selectedTrack?.id);
 }
 
 /**
