@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { Download, MonitorDown, PlusSquare, Share, X } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
 import { cn } from "../../lib/format";
 
 interface BeforeInstallPromptEvent extends Event {
@@ -34,14 +33,12 @@ function isIosDevice(): boolean {
 interface InstallPromptButtonProps {
   className?: string;
   compact?: boolean;
-  fullWidth?: boolean;
   onInstalled?: () => void;
 }
 
 export function InstallPromptButton({
   className,
   compact = false,
-  fullWidth = false,
   onInstalled,
 }: InstallPromptButtonProps) {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
@@ -81,7 +78,6 @@ export function InstallPromptButton({
     };
   }, [onInstalled]);
 
-  // Automatically hide once installed or running standalone.
   if (installed) return null;
 
   const handleClick = async () => {
@@ -104,111 +100,85 @@ export function InstallPromptButton({
         onClick={handleClick}
         aria-label="Install vidPlex app"
         className={cn(
-          "inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-full border border-violet-400/35 bg-violet-500/[0.15] px-3.5 text-[13px] font-semibold text-violet-100 shadow-[inset_0_1px_0_rgba(255,255,255,.14)] transition hover:border-violet-300/50 hover:bg-violet-500/[0.24] hover:text-white active:scale-[0.98]",
-          compact && "px-3 text-[12px]",
-          fullWidth && "w-full rounded-2xl",
+          "inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#13151a] px-3 text-[13px] font-medium text-[#f4f4f6] transition hover:bg-[#1a1d24] active:scale-[0.98]",
+          compact && "px-3",
           className
         )}
       >
-        <Download className="h-4 w-4 shrink-0 text-violet-300" />
-        <span className={cn(compact ? "sm:hidden" : "hidden")}>Install</span>
-        <span className={cn(compact ? "hidden sm:inline" : "inline")}>Install App</span>
+        <Download className="h-4 w-4 shrink-0 text-[#6366f1]" />
+        <span>Install App</span>
       </button>
 
-      <AnimatePresence>
-        {guideOpen && (
-          <div className="fixed inset-0 z-[120] flex items-end justify-center p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center">
-            <motion.button
-              type="button"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setGuideOpen(false)}
-              className="absolute inset-0 bg-[#01030a]/75 backdrop-blur-sm"
-              aria-label="Close install instructions"
-            />
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="install-guide-title"
-              initial={{ opacity: 0, y: 20, scale: 0.98 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 16, scale: 0.98 }}
-              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              className="relative z-10 w-full max-w-sm rounded-3xl border border-white/[0.12] bg-[#070d1d]/95 p-5 text-left shadow-[0_40px_100px_-20px_rgba(0,0,0,.95)] backdrop-blur-2xl"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h2
-                    id="install-guide-title"
-                    className="text-[16px] font-semibold text-white"
-                  >
-                    {isIos ? "Install vidPlex on iPhone / iPad" : "Install vidPlex"}
-                  </h2>
-                  <p className="mt-1 text-[13px] leading-relaxed text-slate-400">
-                    Add vidPlex to your device for a fast, full-screen app experience.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setGuideOpen(false)}
-                  className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center rounded-xl text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
-                  aria-label="Close"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+      {guideOpen && (
+        <div className="fixed inset-0 z-[120] flex items-end justify-center p-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center">
+          <button
+            type="button"
+            onClick={() => setGuideOpen(false)}
+            className="absolute inset-0 bg-black/75"
+            aria-label="Close install instructions"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="install-guide-title"
+            className="relative z-10 w-full max-w-sm rounded-2xl border border-white/[0.1] bg-[#13151a] p-5 text-left"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 id="install-guide-title" className="text-[15px] font-semibold text-[#f4f4f6]">
+                  {isIos ? "Install vidPlex on iOS" : "Install vidPlex"}
+                </h2>
+                <p className="mt-1 text-[13px] leading-relaxed text-[#8e94a0]">
+                  Add vidPlex to your home screen for full-screen standalone access.
+                </p>
               </div>
-
-              {isIos ? (
-                <div className="mt-4 space-y-2.5">
-                  <div className="flex items-center gap-3 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
-                    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-violet-500/15 text-violet-200">
-                      <Share className="h-4 w-4" />
-                    </span>
-                    <p className="text-[13px] text-slate-200">
-                      Tap the <span className="font-semibold text-white">Share</span> icon in Safari&apos;s toolbar
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-3 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
-                    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-cyan-500/15 text-cyan-200">
-                      <PlusSquare className="h-4 w-4" />
-                    </span>
-                    <p className="text-[13px] text-slate-200">
-                      Choose <span className="font-semibold text-white">Add to Home Screen</span>
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-4 space-y-2.5">
-                  <div className="flex items-center gap-3 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
-                    <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-violet-500/15 text-violet-200">
-                      <MonitorDown className="h-4 w-4" />
-                    </span>
-                    <p className="text-[13px] text-slate-200">
-                      Open your browser menu or address bar and select{" "}
-                      <span className="font-semibold text-white">Install vidPlex</span> (or{" "}
-                      <span className="font-semibold text-white">Add to Home Screen</span>).
-                    </p>
-                  </div>
-                  <p className="px-1 text-[11px] leading-relaxed text-slate-500">
-                    The one-click native install dialog appears automatically in HTTPS production builds
-                    (or <code className="text-slate-400">pnpm run preview</code>) once the PNG icons in{" "}
-                    <code className="text-slate-400">public/icons/</code> are added.
-                  </p>
-                </div>
-              )}
-
               <button
                 type="button"
                 onClick={() => setGuideOpen(false)}
-                className="mt-4 inline-flex min-h-[44px] w-full items-center justify-center rounded-2xl bg-[linear-gradient(100deg,#7C3AED_0%,#6D28D9_32%,#3B82F6_72%,#06B6D4_100%)] text-[14px] font-semibold text-white transition active:scale-[0.98]"
+                className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center rounded-lg text-[#8e94a0] transition hover:bg-white/[0.06] hover:text-[#f4f4f6]"
+                aria-label="Close"
               >
-                Got it
+                <X className="h-4 w-4" />
               </button>
-            </motion.div>
+            </div>
+
+            {isIos ? (
+              <div className="mt-4 space-y-2">
+                <div className="flex items-center gap-3 rounded-xl border border-white/[0.08] bg-[#0b0c0e] p-3">
+                  <Share className="h-4 w-4 shrink-0 text-[#6366f1]" />
+                  <p className="text-[13px] text-[#f4f4f6]">
+                    Tap <span className="font-semibold">Share</span> in Safari&apos;s toolbar
+                  </p>
+                </div>
+                <div className="flex items-center gap-3 rounded-xl border border-white/[0.08] bg-[#0b0c0e] p-3">
+                  <PlusSquare className="h-4 w-4 shrink-0 text-[#6366f1]" />
+                  <p className="text-[13px] text-[#f4f4f6]">
+                    Select <span className="font-semibold">Add to Home Screen</span>
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#0b0c0e] p-3">
+                <div className="flex items-start gap-3">
+                  <MonitorDown className="mt-0.5 h-4 w-4 shrink-0 text-[#6366f1]" />
+                  <p className="text-[13px] leading-relaxed text-[#f4f4f6]">
+                    Open your browser menu or address bar and select{" "}
+                    <span className="font-semibold">Install vidPlex</span>.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setGuideOpen(false)}
+              className="mt-4 inline-flex min-h-[44px] w-full items-center justify-center rounded-xl bg-[#6366f1] text-[14px] font-medium text-white transition hover:bg-[#5558e6] active:scale-[0.99]"
+            >
+              Got it
+            </button>
           </div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
     </>
   );
 }
