@@ -50,9 +50,12 @@ export interface ClientDownloadResult {
 }
 
 export class ClientDownloadError extends Error {
-  constructor(message: string) {
+  status?: number;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "ClientDownloadError";
+    this.status = status;
   }
 }
 
@@ -180,7 +183,8 @@ async function fetchStream(url: string, options: TransferOptions): Promise<Blob>
 
   if (!response.ok) {
     throw new ClientDownloadError(
-      `The media host refused the download (HTTP ${response.status}). Try another quality or analyze the link again.`
+      `The media host refused the download (HTTP ${response.status}). Try another quality or analyze the link again.`,
+      response.status
     );
   }
 

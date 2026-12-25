@@ -3,6 +3,7 @@ import toast from "react-hot-toast";
 import { api, ApiError } from "../lib/api";
 import { clientYoutubeService, ClientSourceError } from "../lib/clientYoutubeService";
 import {
+  ClientDownloadError,
   disposeClientEngine,
   downloadInBrowser,
   requiresOnDeviceDownload,
@@ -349,17 +350,65 @@ export function useDownloader() {
           null;
 
         // Instance-resolved streams belong to this browser's IP; mux them here.
+        // If the instance refuses the stream (e.g. HTTP 403 / expired signature),
+        // refresh the stream URLs once and retry; if it still fails, fall back
+        // to a server-side yt-dlp job instead of leaving the user stuck.
+        let forceServerFallback = false;
         if (requiresOnDeviceDownload(activeInfo)) {
-          await runOnDevice(activeInfo, params);
-          return;
+          try {
+            await runOnDevice(activeInfo, params);
+            return;
+          } catch (deviceError) {
+            if (deviceError instanceof ClientDownloadError && deviceError.message === "Download cancelled.") {
+              return;
+            }
+            const status = deviceError instanceof ClientDownloadError ? deviceError.status : undefined;
+            const streamRejected =
+              status === 403 ||
+              status === 404 ||
+              status === 410 ||
+              status === 429 ||
+              (deviceError instanceof ClientDownloadError &&
+                /couldn't reach the media host|cut the transfer short/i.test(deviceError.message));
+
+            if (!streamRejected) throw deviceError;
+
+            // Step 1: refresh stream URLs once (if we didn't already refresh above) and retry on-device.
+            if (!stale) {
+              toast.loading("Stream link expired — refreshing…", { id: "invidious-refresh" });
+              try {
+                const refreshed = await fetchInvidiousVideo(info.id, info.url);
+                refreshed.via = "invidious";
+                const refreshedInfo = applyAudioTrack(refreshed, audioTrackId);
+                setInfo(refreshedInfo);
+                await runOnDevice(refreshedInfo, params);
+                return;
+              } catch (retryError) {
+                if (retryError instanceof ClientDownloadError && retryError.message === "Download cancelled.") {
+                  return;
+                }
+                /* Fall through to server fallback */
+              } finally {
+                toast.dismiss("invidious-refresh");
+              }
+            }
+
+            // Step 2: fall back to server-side yt-dlp (no Invidious streams sent).
+            forceServerFallback = true;
+            toast("Direct stream blocked (403) — switching to server download…", {
+              id: "server-fallback",
+              icon: "🔄",
+            });
+          }
         }
 
+        const useFallbackStreams = usingFallback && !forceServerFallback;
         const selectedVideo =
-          usingFallback && params.type === "video"
+          useFallbackStreams && params.type === "video"
             ? activeInfo.formats.find((format) => format.height === params.height) || null
             : null;
         const selectedAudio =
-          usingFallback && params.type === "audio"
+          useFallbackStreams && params.type === "audio"
             ? activeInfo.audioFormats.find(
                 (format) =>
                   format.format === params.format &&
@@ -369,7 +418,7 @@ export function useDownloader() {
               activeInfo.audioFormats.find((format) => format.format === params.format) ||
               null
             : null;
-        const streams: { video?: string | null; audio?: string | null } | undefined = usingFallback
+        const streams: { video?: string | null; audio?: string | null } | undefined = useFallbackStreams
           ? params.type === "video"
             ? {
                 video: selectedVideo?.streamUrl || null,
@@ -378,7 +427,7 @@ export function useDownloader() {
             : { audio: selectedAudio?.url || null }
           : undefined;
 
-        if (usingFallback && !(params.type === "video" ? streams?.video : streams?.audio)) {
+        if (useFallbackStreams && !(params.type === "video" ? streams?.video : streams?.audio)) {
           throw new Error(
             "The backup source didn't provide a stream for that quality. Pick another option and try again."
           );
