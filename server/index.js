@@ -239,7 +239,21 @@ app.delete("/api/download/:id", async (req, res) => {
 // Serve the production build when it exists.
 const dist = path.resolve(here, "..", "dist");
 if (fs.existsSync(dist)) {
-  app.use(express.static(dist, { maxAge: "1h", index: false }));
+  app.use(
+    express.static(dist, {
+      maxAge: "1h",
+      index: false,
+      setHeaders(res, filePath) {
+        if (filePath.endsWith(`${path.sep}sw.js`) || filePath.endsWith("/sw.js")) {
+          res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+        } else if (filePath.endsWith(".webmanifest")) {
+          res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+          res.setHeader("Cache-Control", "public, max-age=0, must-revalidate");
+        }
+      },
+    })
+  );
   app.use(async (req, res, next) => {
     if (req.method !== "GET" || req.path.startsWith("/api/")) return next();
     try {

@@ -4,6 +4,7 @@ import { Toaster } from "react-hot-toast";
 import { Ambient } from "../background/Ambient";
 import { Navbar } from "./Navbar";
 import { Footer } from "./Footer";
+import { PwaStatus } from "../pwa/PwaStatus";
 
 function ScrollManager() {
   const location = useLocation();
@@ -30,18 +31,28 @@ export function Layout() {
   const isDashboard = location.pathname.startsWith("/dashboard");
 
   return (
-    <div className="relative min-h-screen">
+    <div className="relative min-h-[100dvh] overflow-x-hidden pb-[env(safe-area-inset-bottom)]">
       <Ambient />
       <ScrollManager />
       <Navbar />
-      <main className={isDashboard ? "relative z-10 pt-[84px]" : "relative z-10 pt-[92px]"}>
+      <PwaStatus />
+      <main
+        className={
+          isDashboard
+            ? "relative z-10 pt-[calc(84px+env(safe-area-inset-top))]"
+            : "relative z-10 pt-[calc(92px+env(safe-area-inset-top))]"
+        }
+      >
         <Outlet />
       </main>
       {!isDashboard && <Footer />}
       <Toaster
         position="bottom-right"
         gutter={10}
-        containerStyle={{ zIndex: 200 }}
+        containerStyle={{
+          zIndex: 200,
+          bottom: "max(16px, env(safe-area-inset-bottom))",
+        }}
         toastOptions={{
           duration: 4200,
           style: {

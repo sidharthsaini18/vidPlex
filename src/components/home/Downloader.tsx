@@ -91,11 +91,21 @@ export function Downloader() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const pending = params.get("analyze");
+    const rawTarget =
+      params.get("analyze") || params.get("url") || params.get("text") || "";
+    if (!rawTarget) return;
+
+    // Android share sheets often send title + URL in ?text=; extract the first http(s) link.
+    const urlMatch = rawTarget.match(/https?:\/\/\S+/i);
+    const pending = (urlMatch ? urlMatch[0] : rawTarget).trim();
     if (!pending) return;
+
     setUrl(pending);
     fetchInfo(pending);
     window.history.replaceState({}, "", `${window.location.pathname}${window.location.hash}`);
+    window.setTimeout(() => {
+      document.getElementById("downloader")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
   }, [fetchInfo]);
 
   useEffect(() => {
@@ -178,7 +188,11 @@ export function Downloader() {
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     if (busy) return;
+    inputRef.current?.blur();
     fetchInfo(url);
+    window.setTimeout(() => {
+      document.getElementById("downloader")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 80);
   };
 
   const handlePaste = async () => {
@@ -188,10 +202,14 @@ export function Downloader() {
         toast.error("Your clipboard is empty.");
         return;
       }
-      setUrl(text.trim());
-      inputRef.current?.focus();
+      const trimmed = text.trim();
+      setUrl(trimmed);
+      inputRef.current?.blur();
       toast.success("Link pasted — analyzing…");
-      fetchInfo(text);
+      fetchInfo(trimmed);
+      window.setTimeout(() => {
+        document.getElementById("downloader")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 80);
     } catch {
       toast.error("Clipboard access was blocked. Paste the link manually.");
       inputRef.current?.focus();
@@ -299,7 +317,7 @@ export function Downloader() {
                           setUrl("");
                           inputRef.current?.focus();
                         }}
-                        className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-slate-500 transition hover:bg-white/[0.06] hover:text-white"
+                        className="grid h-11 w-11 min-h-[44px] min-w-[44px] shrink-0 place-items-center rounded-full text-slate-500 transition hover:bg-white/[0.06] hover:text-white"
                         aria-label="Clear URL"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -310,7 +328,7 @@ export function Downloader() {
                     <button
                       type="button"
                       onClick={handlePaste}
-                      className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 text-[12px] font-medium text-slate-300 transition hover:bg-white/[0.07] hover:text-white sm:h-12"
+                      className="inline-flex h-11 min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 text-[12px] font-medium text-slate-300 transition hover:bg-white/[0.07] hover:text-white sm:h-12"
                     >
                       <Clipboard className="h-3.5 w-3.5" />
                       Paste
@@ -593,7 +611,7 @@ function VideoPreview({
             <span className="ml-auto flex items-center gap-1">
               <button
                 onClick={onCopy}
-                className="grid h-7 w-7 place-items-center rounded-lg text-slate-500 transition hover:bg-white/[0.06] hover:text-white"
+                className="grid h-11 w-11 min-h-[44px] min-w-[44px] place-items-center rounded-lg text-slate-500 transition hover:bg-white/[0.06] hover:text-white"
                 aria-label="Copy source link"
               >
                 <Copy className="h-3.5 w-3.5" />
@@ -673,7 +691,7 @@ function VideoPreview({
       {/* Options */}
       <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-3.5 sm:p-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:flex">
             {(
               [
                 { id: "video" as MediaType, label: "MP4 Video", icon: FileVideo, hint: "Picture + sound" },
@@ -688,7 +706,7 @@ function VideoPreview({
                   onClick={() => onTypeChange(option.id)}
                   disabled={busy}
                   className={cn(
-                    "group flex min-w-[132px] items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all duration-300",
+                    "group flex min-h-[48px] min-w-0 items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all duration-300 sm:min-w-[132px]",
                     active
                       ? "border-violet-400/30 bg-gradient-to-br from-violet-500/[0.14] to-cyan-500/[0.05] shadow-[0_0_0_1px_rgba(124,58,237,.15),0_10px_30px_-15px_rgba(124,58,237,.6)]"
                       : "border-white/[0.07] bg-white/[0.02] hover:border-white/[0.14] hover:bg-white/[0.04]",
@@ -736,7 +754,7 @@ function VideoPreview({
                       disabled={!option.available || busy}
                       title={option.available ? `${option.label} · ${formatBytes(option.filesize)}` : "Not available from the source"}
                       className={cn(
-                        "relative rounded-xl border px-2 py-2.5 text-center transition-all duration-300",
+                        "relative min-h-[48px] min-w-[44px] rounded-xl border px-2 py-2.5 text-center transition-all duration-300",
                         active
                           ? "border-violet-400/40 bg-violet-500/[0.14] text-white shadow-[0_0_20px_-8px_rgba(124,58,237,.8)]"
                           : option.available
@@ -771,7 +789,7 @@ function VideoPreview({
                       onClick={() => onAudioFormatChange(format)}
                       disabled={busy}
                       className={cn(
-                        "rounded-md px-2 py-1 text-[10px] font-semibold uppercase tracking-wide transition",
+                        "min-h-[44px] min-w-[48px] rounded-md px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide transition",
                         audioFormat === format ? "bg-white/[0.1] text-white" : "text-slate-500 hover:text-slate-300"
                       )}
                     >
@@ -793,7 +811,7 @@ function VideoPreview({
                       onClick={() => onBitrateChange(option.value)}
                       disabled={busy}
                       className={cn(
-                        "rounded-xl border px-2 py-2.5 text-center transition-all duration-300",
+                        "min-h-[48px] min-w-[44px] rounded-xl border px-2 py-2.5 text-center transition-all duration-300",
                         active
                           ? "border-cyan-400/40 bg-cyan-500/[0.1] text-white shadow-[0_0_20px_-8px_rgba(6,182,212,.8)]"
                           : "border-white/[0.07] bg-white/[0.02] text-slate-300 hover:border-white/[0.16] hover:bg-white/[0.05]"
@@ -839,7 +857,7 @@ function VideoPreview({
                     disabled={busy}
                     aria-pressed={active}
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-[12px] font-medium transition-all duration-200",
+                      "inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-xl border px-3 py-2 text-[12px] font-medium transition-all duration-200",
                       active
                         ? "border-cyan-400/40 bg-cyan-500/[0.12] text-white shadow-[0_0_20px_-8px_rgba(6,182,212,.8)]"
                         : "border-white/[0.07] bg-white/[0.02] text-slate-300 hover:border-white/[0.16] hover:bg-white/[0.05]",
@@ -871,11 +889,11 @@ function VideoPreview({
           </div>
           <div className="flex items-center gap-2">
             {busy ? (
-              <Button variant="danger" size="lg" onClick={onCancel} leftIcon={<X className="h-4 w-4" />}>
+              <Button variant="danger" size="lg" onClick={onCancel} className="w-full min-h-[48px] sm:w-auto" leftIcon={<X className="h-4 w-4" />}>
                 Cancel
               </Button>
             ) : failed ? (
-              <Button size="lg" onClick={onRetry} leftIcon={<RotateCcw className="h-4 w-4" />} magnetic>
+              <Button size="lg" onClick={onRetry} className="w-full min-h-[48px] sm:w-auto" leftIcon={<RotateCcw className="h-4 w-4" />} magnetic>
                 Try again
               </Button>
             ) : (
@@ -885,7 +903,7 @@ function VideoPreview({
                 magnetic
                 leftIcon={<Download className="h-4 w-4" />}
                 rightIcon={<ArrowRight className="h-4 w-4" />}
-                className="min-w-[220px]"
+                className="w-full min-h-[48px] sm:w-auto sm:min-w-[220px]"
               >
                 {completed ? "Download again" : "Start download"}
               </Button>

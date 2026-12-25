@@ -5,6 +5,7 @@ import { ArrowUpRight, LayoutDashboard, Menu, Sparkles, X } from "lucide-react";
 import { Logo } from "./Logo";
 import { Button } from "../ui/Button";
 import { AuthModal } from "./AuthModal";
+import { InstallPromptButton } from "../pwa/InstallPromptButton";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/format";
 
@@ -57,8 +58,8 @@ export function Navbar() {
     <>
       <header
         className={cn(
-          "fixed inset-x-0 top-0 z-50 transition-all duration-500",
-          scrolled ? "py-2" : "py-3 sm:py-4"
+          "fixed inset-x-0 top-0 z-50 pt-[env(safe-area-inset-top)] transition-all duration-500",
+          scrolled ? "py-2 pt-[max(0.5rem,env(safe-area-inset-top))]" : "py-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:py-4 sm:pt-[max(1rem,env(safe-area-inset-top))]"
         )}
       >
         <div className="container-px">
@@ -114,6 +115,7 @@ export function Navbar() {
                 />
                 {health === "up" ? "All systems operational" : health === "down" ? "Service degraded" : "Checking status"}
               </div>
+              <InstallPromptButton compact />
               <button
                 onClick={() => setAuthOpen(true)}
                 className="hidden h-9 items-center rounded-full px-4 text-[13px] font-medium text-slate-300 transition hover:bg-white/[0.06] hover:text-white sm:inline-flex"
@@ -131,7 +133,7 @@ export function Navbar() {
               </Button>
               <button
                 onClick={() => setMobileOpen((value) => !value)}
-                className="grid h-10 w-10 place-items-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-slate-200 lg:hidden"
+                className="grid h-11 w-11 min-h-[44px] min-w-[44px] place-items-center rounded-xl border border-white/[0.08] bg-white/[0.04] text-slate-200 lg:hidden"
                 aria-label="Toggle navigation"
                 aria-expanded={mobileOpen}
               >
@@ -158,7 +160,7 @@ export function Navbar() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -12 }}
               transition={{ duration: 0.22 }}
-              className="fixed inset-x-4 top-[84px] z-50 overflow-hidden rounded-3xl border border-white/[0.1] bg-[#070d1d]/95 p-3 shadow-[0_40px_100px_-20px_rgba(0,0,0,.9)] backdrop-blur-2xl lg:hidden"
+              className="fixed inset-x-4 top-[calc(84px+env(safe-area-inset-top))] z-50 overflow-hidden rounded-3xl border border-white/[0.1] bg-[#070d1d]/95 p-3 shadow-[0_40px_100px_-20px_rgba(0,0,0,.9)] backdrop-blur-2xl lg:hidden"
             >
               <nav className="space-y-1">
                 {LINKS.map((link) => (
@@ -175,9 +177,11 @@ export function Navbar() {
               </nav>
               <div className="my-2 h-px bg-white/[0.07]" />
               <div className="grid gap-2 p-1">
+                <InstallPromptButton fullWidth onInstalled={() => setMobileOpen(false)} />
                 <Button
                   variant="secondary"
                   fullWidth
+                  className="min-h-[44px]"
                   leftIcon={<Sparkles className="h-4 w-4" />}
                   onClick={() => {
                     setMobileOpen(false);
@@ -189,6 +193,7 @@ export function Navbar() {
                 <Button
                   href="/dashboard"
                   fullWidth
+                  className="min-h-[44px]"
                   leftIcon={<LayoutDashboard className="h-4 w-4" />}
                   onClick={() => setMobileOpen(false)}
                 >
